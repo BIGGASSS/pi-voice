@@ -25,7 +25,7 @@ Pi Voice uses Pi's own OpenAI credential, so nothing is stored by the extension:
 1. an `openai` API key added with `/login` (or set in `auth.json`, including `!command` keys), then
 2. the `OPENAI_API_KEY` environment variable.
 
-A ChatGPT subscription sign-in can't call OpenAI's audio API. If Pi is signed in to OpenAI that way, Pi Voice uses `OPENAI_API_KEY` instead. Transcription is billed to that OpenAI API account.
+A ChatGPT subscription sign-in can't call OpenAI's audio API. If Pi is signed in to OpenAI that way, Pi Voice uses `OPENAI_API_KEY` instead. The same applies when Pi's `openai` provider points at a custom endpoint, such as a gateway: its key is never sent to OpenAI. Transcription is billed to that OpenAI API account.
 
 **Privacy:** each recording is uploaded to OpenAI when you stop recording. Nothing is sent while you are still speaking or after you cancel with `Esc`.
 
@@ -59,7 +59,7 @@ Every term is sent to OpenAI as a recognition keyword. Spellings after the colon
 
 ### Filler words
 
-**Remove filler words** is on by default. It strips hesitations such as "uh", "hmm", and "ehm". "um", "ah", and "eh" are only removed when the transcription language is English, because they are real words in other languages.
+**Remove filler words** is on by default. It strips hesitations such as "uh", "hmm", and "ehm". Lines without filler words, such as dictated code, are left untouched. "um", "ah", and "eh" are only removed when the transcription language is English, because they are real words in other languages.
 
 ## Upgrading from pi-transcribe
 

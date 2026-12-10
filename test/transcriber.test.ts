@@ -120,3 +120,18 @@ test("the key is resolved for every take and a missing key fails before uploadin
   assert.equal(aborted.resolutions(), 0);
   assert.equal(aborted.forms.length, 0);
 });
+
+test("a key for a custom openai endpoint is never sent to OpenAI", async () => {
+  const model = (baseUrl: string) => ({ provider: "openai", baseUrl });
+  const official = { ...registry("sk-pi"), getAll: () => [model("https://api.openai.com/v1"), { provider: "other", baseUrl: "http://localhost" }] };
+  assert.deepEqual(await resolveOpenAIApiKey(official as never, {}), { ok: true, apiKey: "sk-pi", source: "pi" });
+
+  const gateway = { ...registry("gateway-key"), getAll: () => [model("https://gateway.example/v1")] };
+  assert.deepEqual(await resolveOpenAIApiKey(gateway as never, { OPENAI_API_KEY: "sk-env" }), {
+    ok: true, apiKey: "sk-env", source: "env",
+  });
+  assert.deepEqual(gateway.lookups, []);
+  const missing = await resolveOpenAIApiKey(gateway as never, {});
+  assert.equal(missing.ok, false);
+  assert.equal(!missing.ok && missing.error.reason, "custom-endpoint");
+});

@@ -35,20 +35,34 @@ export function removeFillerWords(text: string, language?: string): string {
     `(?<![\\p{L}\\p{N}_])(?:${words.map(escapeRegex).join("|")})(?![\\p{L}\\p{N}_])([,.!?]?)`,
     "giu",
   );
+  // Only lines that contain a filler are tidied, and they keep their
+  // indentation, so dictated code and lists stay as spoken.
+  return text
+    .split(/(\r?\n)/)
+    .map((line, index) => {
+      if (index % 2 === 1 || line.search(pattern) < 0) return line;
+      const indent = /^[^\S\r\n]*/.exec(line)![0];
+      return indent + removeFromLine(line.slice(indent.length), pattern);
+    })
+    .join("")
+    .trim();
+}
+
+function removeFromLine(line: string, pattern: RegExp): string {
   let lastEnd = -1;
   let lastStandalone = false;
   let lastKept = "";
-  return text
-    .replace(pattern, (match, punctuation: string, offset: number, source: string) => {
+  return line
+    .replace(pattern, (match, punctuation: string, offset: number) => {
       // A filler that is its own sentence takes its punctuation with it;
       // mid-sentence it keeps punctuation that ends the retained speech.
       // Consecutive fillers count as one run.
-      const gap = source.slice(lastEnd, offset);
+      const gap = line.slice(lastEnd, offset);
       const standalone = lastEnd >= 0 && /^[^\S\r\n]*$/.test(gap)
         ? lastStandalone || lastKept !== ""
         : (() => {
-            const before = source.slice(0, offset).replace(/[^\S\r\n]+$/, "");
-            return before === "" || /[.!?\r\n]$/.test(before);
+            const before = line.slice(0, offset).replace(/[^\S\r\n]+$/, "");
+            return before === "" || /[.!?]$/.test(before);
           })();
       const kept = standalone || punctuation === "," ? "" : punctuation;
       lastEnd = offset + match.length;
@@ -57,7 +71,6 @@ export function removeFillerWords(text: string, language?: string): string {
       return kept;
     })
     .replace(/[^\S\r\n]{2,}/g, " ")
-    .replace(/[^\S\r\n]*([\r\n])[^\S\r\n]*/g, "$1")
     // A removed word before sentence punctuation leaves a stray space or comma.
     .replace(/[^\S\r\n]+([.!?])/g, "$1")
     .replace(/,([.!?])/g, "$1")

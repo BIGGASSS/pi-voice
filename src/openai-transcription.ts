@@ -4,7 +4,8 @@ import { CAPTURE_SAMPLE_RATE } from "./audio-constants.js";
  * OpenAI speech-to-text, modelled on t3code's CloudSpeech service: the whole
  * recording is uploaded once as 16 kHz mono WAV after recording stops.
  */
-export const OPENAI_TRANSCRIPTION_URL = "https://api.openai.com/v1/audio/transcriptions";
+export const OPENAI_API_HOST = "api.openai.com";
+export const OPENAI_TRANSCRIPTION_URL = `https://${OPENAI_API_HOST}/v1/audio/transcriptions`;
 export const OPENAI_TRANSCRIPTION_MODEL = "gpt-transcribe";
 /** OpenAI rejects uploads above 25 MB, about 13 minutes of 16-bit 16 kHz audio. */
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
@@ -16,6 +17,7 @@ const WAV_HEADER_BYTES = 44;
 export type OpenAITranscriptionErrorReason =
   | "missing-key"
   | "oauth-only"
+  | "custom-endpoint"
   | "rejected-key"
   | "rate-limit"
   | "too-long"
@@ -29,6 +31,8 @@ function reasonMessage(reason: OpenAITranscriptionErrorReason, detail?: string):
       return `No OpenAI API key is configured. ${KEY_HELP}`;
     case "oauth-only":
       return `Pi is signed in to OpenAI with a ChatGPT subscription, which can't be used for transcription. ${KEY_HELP}`;
+    case "custom-endpoint":
+      return "Pi's OpenAI provider uses a custom endpoint, so its key isn't sent to OpenAI. Restart Pi with OPENAI_API_KEY set to an OpenAI API key.";
     case "rejected-key":
       return "OpenAI rejected the API key. Check its permissions and billing.";
     case "rate-limit":

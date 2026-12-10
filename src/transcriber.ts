@@ -3,6 +3,7 @@ import { applyDictionaryAliases, recognitionKeywords } from "./dictionary.js";
 import { removeFillerWords } from "./filler-words.js";
 import {
   isPlausibleApiKey,
+  OPENAI_API_HOST,
   OpenAITranscriptionError,
   transcribeWithOpenAI,
 } from "./openai-transcription.js";
@@ -25,14 +26,17 @@ export type ApiKeyResolution =
  * OPENAI_API_KEY. A ChatGPT sign-in is OAuth and cannot call the audio API.
  */
 export async function resolveOpenAIApiKey(
-  registry: Pick<ModelRegistry, "getApiKeyForProvider" | "isUsingOAuth">,
+  registry: Pick<ModelRegistry, "getApiKeyForProvider" | "isUsingOAuth"> &
+    Partial<Pick<ModelRegistry, "getAll">>,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<ApiKeyResolution> {
   let oauth = false;
   try {
     oauth = registry.isUsingOAuth({ provider: "openai" } as Parameters<ModelRegistry["isUsingOAuth"]>[0]);
   } catch { /* Older Pi versions: treat the credential as an API key. */ }
-  if (!oauth) {
+  // A key for an overridden `openai` endpoint (a proxy or gateway) must not be sent to OpenAI.
+  const customEndpoint = !oauth && usesCustomOpenAIEndpoint(registry);
+  if (!oauth && !customEndpoint) {
     let key: string | undefined;
     try {
       key = (await registry.getApiKeyForProvider("openai"))?.trim();
@@ -41,7 +45,29 @@ export async function resolveOpenAIApiKey(
   }
   const envKey = env.OPENAI_API_KEY?.trim();
   if (isPlausibleApiKey(envKey)) return { ok: true, apiKey: envKey, source: "env" };
-  return { ok: false, error: new OpenAITranscriptionError(oauth ? "oauth-only" : "missing-key") };
+  return {
+    ok: false,
+    error: new OpenAITranscriptionError(
+      oauth ? "oauth-only" : customEndpoint ? "custom-endpoint" : "missing-key",
+    ),
+  };
+}
+
+function usesCustomOpenAIEndpoint(registry: Partial<Pick<ModelRegistry, "getAll">>): boolean {
+  let models: ReturnType<ModelRegistry["getAll"]>;
+  try {
+    models = registry.getAll?.() ?? [];
+  } catch {
+    return false;
+  }
+  return models.some((model) => {
+    if (model.provider !== "openai") return false;
+    try {
+      return new URL(model.baseUrl).host !== OPENAI_API_HOST;
+    } catch {
+      return true;
+    }
+  });
 }
 
 /** Dictionary aliases first, then filler words, as t3code does. */

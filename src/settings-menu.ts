@@ -53,7 +53,8 @@ type SettingsHomeChoice = SingleSelectChoice<SettingsAction> & {
 
 export function apiKeySummary(key: ApiKeyResolution): string {
   if (key.ok) return key.source === "env" ? "✓ OPENAI_API_KEY" : "✓ Pi OpenAI credential";
-  return key.error.reason === "oauth-only" ? "✗ ChatGPT sign-in only" : "✗ Not configured";
+  if (key.error.reason === "oauth-only") return "✗ ChatGPT sign-in only";
+  return key.error.reason === "custom-endpoint" ? "✗ Custom endpoint key" : "✗ Not configured";
 }
 
 async function saveUpdatedSettings(

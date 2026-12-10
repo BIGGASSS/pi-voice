@@ -23,7 +23,7 @@ test("filler words inside other words are kept", () => {
 });
 
 test("spaces are tidied without merging lines", () => {
-  assert.equal(removeFillerWords("  first uh  word \n uh second  line  ", "en"), "first word\nsecond line");
+  assert.equal(removeFillerWords("  first uh  word \n uh second  line  ", "en"), "first word\n second line");
   assert.equal(removeFillerWords("uh hmm", "en"), "");
 });
 
@@ -40,4 +40,9 @@ test("a filler that is its own sentence takes its punctuation", () => {
   assert.equal(removeFillerWords("Done. Uh, um? Next.", "en"), "Done. Next.");
   assert.equal(removeFillerWords("Ship it hmm, uh. Go", "en"), "Ship it. Go");
   assert.equal(removeFillerWords("Ship it, uh, um. Go.", "en"), "Ship it. Go.");
+});
+
+test("lines without filler words keep their indentation and spacing", () => {
+  assert.equal(removeFillerWords("if ready:\n    run()", "en"), "if ready:\n    run()");
+  assert.equal(removeFillerWords("if ready:\n    uh run()\n  done  now", "en"), "if ready:\n    run()\n  done  now");
 });
