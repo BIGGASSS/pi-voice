@@ -133,7 +133,7 @@ export function showDictationResult(ctx: ExtensionContext, result: DictationResu
   if (result.originalText !== undefined) {
     // Notifications appear in the chat area, separate from the editable result.
     // Unlike the completion widget, this is not cleared by our five-second timer.
-    ctx.ui.notify(`Original ASR transcript:\n${result.originalText}`, "info");
+    ctx.ui.notify(`Original transcript:\n${result.originalText}`, "info");
   }
   showTranscribeStatus(ctx, formatTranscriptionSummary(result.speechSeconds, result.transcribeSeconds));
 }
@@ -163,8 +163,6 @@ export function showReadyStatus(
   ]);
 }
 
-export type MeterModelState = "loading" | "ready" | "failed";
-
 /** Peak-hold band levels computed from capture frames. */
 export class SpectrumAnalyzer {
   readonly bands: number[] = Array.from({ length: BAND_EDGES_HZ.length - 1 }, () => 0);
@@ -191,7 +189,7 @@ export class SpectrumAnalyzer {
 }
 
 /**
- * The one-line recording meter: band blocks, elapsed time, model state, and
+ * The one-line recording meter: band blocks, elapsed time, and
  * an optional trailing hint. Every surface that shows a recording renders
  * through here so the editor widget and the setup pane look the same.
  */
@@ -200,7 +198,6 @@ export function renderMeterLine(
   options: {
     bands: readonly number[];
     elapsedMs: number;
-    modelState: MeterModelState;
     actionHint?: string;
     discardHint?: string;
   },
@@ -209,8 +206,6 @@ export function renderMeterLine(
     theme.fg("accent", options.bands.map(blockForLevel).join("")),
     theme.fg("muted", formatElapsed(options.elapsedMs)),
   ];
-  if (options.modelState === "loading") parts.push(theme.fg("dim", "loading model"));
-  if (options.modelState === "failed") parts.push(theme.fg("warning", "model load failed"));
   if (options.actionHint) parts.push(theme.fg("muted", options.actionHint));
   if (options.discardHint) parts.push(theme.fg("dim", options.discardHint));
   return parts.join("  ");
@@ -223,7 +218,6 @@ export class RecordingMeter {
   private nextPaintAt = 0;
   private lastLine: string | undefined;
   private ctx: ExtensionContext | undefined;
-  private modelState: MeterModelState = "loading";
   private hints: { action: string; discard: string } | undefined;
 
   start(
@@ -237,12 +231,6 @@ export class RecordingMeter {
     this.analyzer.reset();
     this.nextPaintAt = 0;
     this.lastLine = undefined;
-    this.modelState = "loading";
-    this.paint();
-  }
-
-  setModelState(state: MeterModelState): void {
-    this.modelState = state;
     this.paint();
   }
 
@@ -271,7 +259,6 @@ export class RecordingMeter {
     const line = renderMeterLine(ctx.ui.theme, {
       bands: this.analyzer.bands,
       elapsedMs: Date.now() - this.startedAt,
-      modelState: this.modelState,
       actionHint: this.hints?.action,
       discardHint: this.hints?.discard,
     });

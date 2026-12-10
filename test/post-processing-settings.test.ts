@@ -3,21 +3,15 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { initTheme } from "@earendil-works/pi-coding-agent";
-import { CATALOG_MODELS } from "../src/catalog.js";
-import { CatalogModelPicker } from "../src/model-picker.js";
-import { changeOnboardingModel, runModelSelection } from "../src/onboarding.js";
-import { RecommendedModelPicker } from "../src/recommendation-picker.js";
-import { recommendModels } from "../src/recommendations.js";
 import {
   DEFAULT_POST_PROCESSING_PROMPT,
   defaultPostProcessingSettings,
+  defaultSettings,
   readSettings,
-  settingsForModel,
   writeSettings,
   type PostProcessingSettings,
 } from "../src/settings.js";
-import { cacheCatalogModel, isolatedModelCache } from "./model-cache-helper.js";
-import { isolatedSettings, scriptedSettingsContext } from "./post-processing-helper.js";
+import { isolatedSettings } from "./post-processing-helper.js";
 
 initTheme("dark");
 
@@ -29,10 +23,7 @@ const correction: PostProcessingSettings = {
 };
 
 function initialSettings(postProcessing?: PostProcessingSettings) {
-  return settingsForModel("parakeet-unified-en-0.6b", "/tmp/asr-model", {
-    postProcessing,
-    preferredLanguages: ["en"],
-  });
+  return defaultSettings({ postProcessing, transcriptionLanguage: "en" });
 }
 
 test("post-processing defaults are disabled and independent with a conservative prompt", () => {
@@ -74,7 +65,7 @@ test("legacy filename migration persists disabled post-processing defaults", asy
   await assert.rejects(readFile(legacyPath), { code: "ENOENT" });
 });
 
-test("malformed post-processing fails closed without invalidating ASR settings", async (t) => {
+test("malformed post-processing fails closed without invalidating transcription settings", async (t) => {
   const directory = isolatedSettings(t);
   const invalidValues: unknown[] = [
     null, true, "enabled", [], {},
@@ -115,81 +106,12 @@ test("valid enabled, disabled, and unselected configurations round-trip unchange
   }
 });
 
-test("settingsForModel preserves and clones post-processing across ASR model switches", () => {
+test("defaultSettings clones post-processing instead of sharing it", () => {
   const initial = initialSettings(correction);
-  const otherModel = CATALOG_MODELS.find((model) => model.id !== initial.model.id)!;
-  const updated = settingsForModel(otherModel.id, "/tmp/other-model", initial);
+  const updated = defaultSettings(initial);
   assert.deepEqual(updated.postProcessing, correction);
   assert.notEqual(updated.postProcessing, initial.postProcessing);
   assert.notEqual(updated.postProcessing.model, initial.postProcessing.model);
   updated.postProcessing.model!.id = "changed";
   assert.equal(initial.postProcessing.model!.id, correction.model!.id);
-});
-
-test("runModelSelection preserves correction through repeated ASR switches", async (t) => {
-  isolatedSettings(t);
-  const cache = isolatedModelCache(t);
-  let configured = initialSettings(correction);
-  for (const target of CATALOG_MODELS.filter((model) => model.id !== configured.model.id).slice(0, 2)) {
-    cacheCatalogModel(cache, target);
-    const script = scriptedSettingsContext([{
-      type: "custom",
-      run: (pane) => {
-        assert.ok(pane instanceof CatalogModelPicker);
-        pane.handleInput(target.id);
-        pane.handleInput("\r");
-      },
-    }]);
-    const result = await runModelSelection(script.ctx, {
-      ...configured,
-      currentModelId: configured.model.id,
-      postActivation: "advance",
-    });
-    script.assertFinished();
-    assert.ok(result);
-    assert.equal(result.model.id, target.id);
-    assert.deepEqual(result.postProcessing, correction);
-    assert.deepEqual((await readSettings()).settings, result);
-    configured = result;
-  }
-});
-
-test("changeOnboardingModel preserves correction through recommendation and catalog paths", async (t) => {
-  isolatedSettings(t);
-  const cache = isolatedModelCache(t);
-  const current = initialSettings(correction);
-  for (const pick of recommendModels(CATALOG_MODELS, current.preferredLanguages)) {
-    cacheCatalogModel(cache, pick.model);
-  }
-  const recommended = scriptedSettingsContext([{
-    type: "custom",
-    run: (pane) => {
-      assert.ok(pane instanceof RecommendedModelPicker);
-      pane.handleInput("\x1b[A");
-      pane.handleInput("\r");
-    },
-  }]);
-  const result = await changeOnboardingModel(recommended.ctx, current);
-  recommended.assertFinished();
-  assert.deepEqual(result?.postProcessing, correction);
-  assert.deepEqual((await readSettings()).settings, result);
-
-  const target = CATALOG_MODELS.find((model) => model.id !== current.model.id)!;
-  cacheCatalogModel(cache, target);
-  const browse = scriptedSettingsContext([
-    { type: "custom", run: (pane) => pane.handleInput?.("o") },
-    {
-      type: "custom",
-      run: (pane) => {
-        assert.ok(pane instanceof CatalogModelPicker);
-        pane.handleInput(target.id);
-        pane.handleInput("\r");
-      },
-    },
-  ]);
-  const browsed = await changeOnboardingModel(browse.ctx, current);
-  browse.assertFinished();
-  assert.equal(browsed?.model.id, target.id);
-  assert.deepEqual(browsed?.postProcessing, correction);
-  assert.deepEqual((await readSettings()).settings, browsed);
 });

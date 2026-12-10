@@ -1,6 +1,7 @@
-import { Deferred } from "../src/deferred.js";
+import { Deferred } from "./deferred.js";
 import type { DictationCapture } from "../src/dictation-controller.js";
-import type { DictationReservation } from "../src/transcription-service.js";
+import type { TranscribeSettings } from "../src/settings.js";
+import type { Transcriber } from "../src/transcriber.js";
 
 export class FakeCapture implements DictationCapture {
   onFrame?: (frame: Int16Array) => void;
@@ -21,33 +22,21 @@ export class FakeCapture implements DictationCapture {
   }
 }
 
-export class FakeReservation implements DictationReservation {
-  readonly prepared = new Deferred();
-  readonly ready = this.prepared.promise;
-  readonly result = new Deferred<string>();
-  readonly chunks: Float32Array[] = [];
-  cancelled = 0;
-  submissions = 0;
-  pcm: Float32Array | undefined;
-  signal: AbortSignal | undefined;
-  feed(chunk: Float32Array): void { this.chunks.push(chunk); }
-  submit(pcm: Float32Array, signal?: AbortSignal): Promise<string> {
-    this.submissions++;
-    this.pcm = pcm;
-    this.signal = signal;
-    return this.result.promise;
-  }
-  cancel(): void { if (!this.submissions) this.cancelled++; }
-}
+/** One upload: the arguments it received and a gate that settles its result. */
+export type TranscribeCall = {
+  pcm: Float32Array;
+  settings: TranscribeSettings;
+  signal: AbortSignal;
+  result: Deferred<string>;
+};
 
-export function fakeDictationService() {
-  const reservations: FakeReservation[] = [];
-  return {
-    reservations,
-    reserveDictation() {
-      const reservation = new FakeReservation();
-      reservations.push(reservation);
-      return reservation;
-    },
+/** A fake `Transcriber` whose every call is recorded and settled by the test. */
+export function fakeTranscriber() {
+  const calls: TranscribeCall[] = [];
+  const transcribe: Transcriber = (pcm, settings, signal) => {
+    const result = new Deferred<string>();
+    calls.push({ pcm, settings, signal, result });
+    return result.promise;
   };
+  return { calls, transcribe };
 }

@@ -132,7 +132,7 @@ async function confirmProviderCall(
 ): Promise<boolean> {
   return ctx.ui.confirm(
     "Enable transcript correction?",
-    `Dictation transcripts will be sent to ${modelLabel(model)} for correction with ${reasoning} reasoning. This may cost money. Audio transcription remains local, and the main session model and thinking level are unchanged.`,
+    `Dictation transcripts will be sent to ${modelLabel(model)} for correction with ${reasoning} reasoning. This may cost money. The main session model and thinking level are unchanged.`,
   );
 }
 
@@ -154,7 +154,7 @@ export async function showPostProcessingMenu(
         value: "toggle",
         label: current.enabled ? "Disable post-processing" : "Enable post-processing",
         description: current.enabled
-          ? "Use the local ASR transcript without LLM correction"
+          ? "Use the OpenAI transcript without LLM correction"
           : "Requires a chosen LLM and reasoning level; sends transcripts to its provider and may cost money",
       },
       {

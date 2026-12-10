@@ -1,10 +1,9 @@
 import { readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { normalizeDictionary, type DictionaryEntry } from "./dictionary.js";
 import {
-  languageIdentity,
-  getCatalogModel,
-  resolveModelLanguage,
-  type CatalogModel,
-} from "./catalog.js";
+  normalizeTranscriptionLanguage,
+  type TranscriptionLanguage,
+} from "./languages.js";
 import { DEFAULT_SHORTCUT, normalizeShortcut } from "./shortcut-core.js";
 import { legacySettingsPath, settingsPath } from "./settings-path.js";
 import {
@@ -18,8 +17,10 @@ export {
   type PostProcessingReasoningLevel,
   type PostProcessingSettings,
 } from "./post-processing-settings.js";
+export type { DictionaryEntry } from "./dictionary.js";
+export type { TranscriptionLanguage } from "./languages.js";
 
-const SETTINGS_VERSION = 1;
+const SETTINGS_VERSION = 2;
 
 export type MicrophoneSetting =
   | { type: "system-default" }
@@ -27,58 +28,26 @@ export type MicrophoneSetting =
 
 export const DEFAULT_MICROPHONE: MicrophoneSetting = { type: "system-default" };
 
-export type ChineseOutput = "simplified" | "traditional-taiwan" | "traditional-hong-kong";
-
-function defaultChineseOutput(): ChineseOutput {
-  const locale = Intl.DateTimeFormat().resolvedOptions().locale;
-  const subtags = locale.toLowerCase().split("-");
-  if (subtags.includes("hk") || subtags.includes("mo")) return "traditional-hong-kong";
-  if (subtags.includes("tw") || subtags.includes("hant")) return "traditional-taiwan";
-  return "simplified";
-}
-
-/** "auto" asks a capable model to detect the language; otherwise this is a language code. */
-export type TranscriptionLanguage = string;
-
 export type TranscribeSettings = {
-  version: 1;
-  backend: { type: "transcribe-cpp" };
+  version: 2;
+  provider: "openai";
   shortcut: string;
-  preferredLanguages: string[];
   transcriptionLanguage: TranscriptionLanguage;
-  chineseOutput: ChineseOutput;
   microphone: MicrophoneSetting;
+  dictionary: DictionaryEntry[];
+  removeFillerWords: boolean;
   postProcessing: PostProcessingSettings;
-  model: {
-    source: "catalog";
-    id: string;
-    path: string;
-  };
 };
 
 type SettingsReadResult = {
   settings?: TranscribeSettings;
   warning?: string;
+  /** Settings were saved by the local-model version, which never uploaded audio. */
+  migratedFromLocal?: boolean;
 };
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function normalizeLanguages(value: unknown): string[] | undefined {
-  if (!Array.isArray(value) || !value.every((language) => typeof language === "string")) {
-    return undefined;
-  }
-  const languages = [...new Set(value.map(languageIdentity).filter(Boolean))];
-  return languages.length > 0 ? languages : undefined;
-}
-
-function validateChineseOutput(value: unknown): ChineseOutput {
-  return value === "simplified" ||
-    value === "traditional-taiwan" ||
-    value === "traditional-hong-kong"
-    ? value
-    : defaultChineseOutput();
 }
 
 function validateMicrophone(value: unknown): MicrophoneSetting | undefined {
@@ -96,68 +65,25 @@ function validateMicrophone(value: unknown): MicrophoneSetting | undefined {
   return { type: "device", name: value.name, occurrence: value.occurrence as number };
 }
 
-function defaultTranscriptionLanguage(
-  model: CatalogModel,
-  preferredLanguages: readonly string[] = [],
-): TranscriptionLanguage {
-  if (model.capabilities.languageDetection) return "auto";
-  for (const language of preferredLanguages) {
-    const code = resolveModelLanguage(model, language);
-    if (code) return code;
-  }
-  return model.languages[0] ?? "en";
-}
-
-/** Keep an exact model language when possible; otherwise choose a safe default. */
-export function transcriptionLanguageForModel(
-  value: unknown,
-  model: CatalogModel,
-  preferredLanguages: readonly string[] = [],
-): TranscriptionLanguage {
-  if (typeof value === "string") {
-    if (value === "auto" && model.capabilities.languageDetection) return value;
-    if (value !== "auto") {
-      const code = resolveModelLanguage(model, value);
-      if (code) return code;
-    }
-  }
-  return defaultTranscriptionLanguage(model, preferredLanguages);
-}
-
+/** Version 1 stored a local model; its shortcut, language, microphone, and correction carry over. */
 function validateSettings(value: unknown): TranscribeSettings | undefined {
-  if (!isObject(value) || value.version !== SETTINGS_VERSION) return undefined;
-  if (!isObject(value.backend) || value.backend.type !== "transcribe-cpp") return undefined;
+  if (!isObject(value) || (value.version !== 1 && value.version !== SETTINGS_VERSION)) {
+    return undefined;
+  }
   const shortcut =
     typeof value.shortcut === "string" ? normalizeShortcut(value.shortcut) : undefined;
-  if (!shortcut) return undefined;
-  if (!isObject(value.model) || value.model.source !== "catalog") return undefined;
-  if (typeof value.model.id !== "string") return undefined;
-  const model = getCatalogModel(value.model.id);
-  if (!model) return undefined;
-  if (typeof value.model.path !== "string" || value.model.path.length === 0) return undefined;
-
-  const preferredLanguages = normalizeLanguages(value.preferredLanguages);
   const microphone = validateMicrophone(value.microphone);
-  if (!preferredLanguages || !microphone) return undefined;
-
+  if (!shortcut || !microphone) return undefined;
   return {
     version: SETTINGS_VERSION,
-    backend: { type: "transcribe-cpp" },
+    provider: "openai",
     shortcut,
-    preferredLanguages,
-    transcriptionLanguage: transcriptionLanguageForModel(
-      value.transcriptionLanguage,
-      model,
-      preferredLanguages,
-    ),
-    chineseOutput: validateChineseOutput(value.chineseOutput),
+    transcriptionLanguage: normalizeTranscriptionLanguage(value.transcriptionLanguage),
     microphone,
+    dictionary: normalizeDictionary(value.dictionary),
+    removeFillerWords:
+      typeof value.removeFillerWords === "boolean" ? value.removeFillerWords : true,
     postProcessing: validatePostProcessingSettings(value.postProcessing),
-    model: {
-      source: "catalog",
-      id: value.model.id,
-      path: value.model.path,
-    },
   };
 }
 
@@ -174,6 +100,7 @@ async function readSettingsFile(path: string): Promise<SettingsReadResult> {
       settings.postProcessing.reasoning === undefined;
     return {
       settings,
+      ...(isObject(parsed) && parsed.version === 1 ? { migratedFromLocal: true } : {}),
       ...(needsReasoning ? {
         warning: "Post-processing is disabled: choose a required reasoning level in /voice-settings → Post-processing, then enable it again. Your model and prompt have been kept.",
       } : {}),
@@ -204,6 +131,7 @@ export async function readSettings(): Promise<SettingsReadResult> {
   } catch (error) {
     return {
       settings: legacy.settings,
+      migratedFromLocal: legacy.migratedFromLocal,
       warning: `Loaded legacy settings from ${legacyPath}, but could not migrate them to ${currentPath}: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
@@ -223,38 +151,17 @@ export async function writeSettings(settings: TranscribeSettings): Promise<void>
   }
 }
 
-type ModelSettingsOptions = {
-  shortcut?: string;
-  preferredLanguages?: readonly string[];
-  transcriptionLanguage?: TranscriptionLanguage;
-  chineseOutput?: ChineseOutput;
-  microphone?: MicrophoneSetting;
-  postProcessing?: PostProcessingSettings;
-};
-
-export function settingsForModel(
-  modelId: string,
-  modelPath: string,
-  options: ModelSettingsOptions = {},
+export function defaultSettings(
+  options: Partial<Omit<TranscribeSettings, "version" | "provider">> = {},
 ): TranscribeSettings {
-  const model = getCatalogModel(modelId);
-  if (!model) throw new Error(`Unknown catalog model: ${modelId}`);
-  const preferredLanguages = [
-    ...new Set((options.preferredLanguages ?? ["en"]).map(languageIdentity)),
-  ];
   return {
     version: SETTINGS_VERSION,
-    backend: { type: "transcribe-cpp" },
+    provider: "openai",
     shortcut: options.shortcut ?? DEFAULT_SHORTCUT,
-    preferredLanguages,
-    transcriptionLanguage: transcriptionLanguageForModel(
-      options.transcriptionLanguage,
-      model,
-      preferredLanguages,
-    ),
-    chineseOutput: options.chineseOutput ?? defaultChineseOutput(),
+    transcriptionLanguage: normalizeTranscriptionLanguage(options.transcriptionLanguage),
     microphone: { ...(options.microphone ?? DEFAULT_MICROPHONE) },
+    dictionary: normalizeDictionary(options.dictionary ?? []),
+    removeFillerWords: options.removeFillerWords ?? true,
     postProcessing: validatePostProcessingSettings(options.postProcessing),
-    model: { source: "catalog", id: modelId, path: modelPath },
   };
 }

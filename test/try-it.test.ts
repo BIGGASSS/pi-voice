@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { Deferred } from "../src/deferred.js";
+import { Deferred } from "./deferred.js";
 import type { DictationControllerOptions } from "../src/dictation-controller.js";
-import { settingsForModel } from "../src/settings.js";
-import { needsFasterModel, TryItPane, type TryItResult } from "../src/try-it.js";
-import { FakeCapture, fakeDictationService } from "./dictation-helper.js";
+import { defaultSettings } from "../src/settings.js";
+import { TryItPane, type TryItResult } from "../src/try-it.js";
+import { FakeCapture, fakeTranscriber } from "./dictation-helper.js";
 import { nextTurn } from "./helpers.js";
 import { keybindings, testTheme, testTui } from "./ui-helpers.js";
 
@@ -15,18 +15,19 @@ const RECORD = "\x07"; // ctrl+g
 const ESC = "\x1b";
 
 function harness(postProcess: DictationControllerOptions["postProcess"], enabled = true) {
-  const service = fakeDictationService();
+  const transcriber = fakeTranscriber();
   const captures: FakeCapture[] = [];
   const results: TryItResult[] = [];
   let now = 0;
-  const settings = settingsForModel("parakeet-unified-en-0.6b", "/tmp/try-it-model", {
+  const settings = defaultSettings({
     shortcut: "ctrl+g",
+    transcriptionLanguage: "en",
     postProcessing: {
       enabled, reasoning: "low", model: { provider: "test-correction", id: "dedicated-llm" },
       prompt: "Conservatively correct this transcript.",
     },
   });
-  const pane = new TryItPane(testTui(32), testTheme(), keybindings(), settings, service,
+  const pane = new TryItPane(testTui(32), testTheme(), keybindings(), settings, transcriber.transcribe,
     (result) => results.push(result), {
       createCapture: () => {
         const capture = new FakeCapture();
@@ -37,32 +38,24 @@ function harness(postProcess: DictationControllerOptions["postProcess"], enabled
       postProcess,
       now: () => now,
     });
-  return { pane, service, captures, results, render: () => pane.render(80).join("\n"), time: (value: number) => { now = value; } };
+  return { pane, transcriber, captures, results, render: () => pane.render(80).join("\n"), time: (value: number) => { now = value; } };
 }
 
 async function recordAndTranscribe(h: ReturnType<typeof harness>, text = "raw uncorrected transcript"): Promise<void> {
   h.render();
-  await nextTurn(); // Let the first-render preparation run without native work.
   h.pane.handleInput(RECORD);
   await nextTurn();
-  const reservation = h.service.reservations.at(-1)!;
-  reservation.prepared.resolve();
   assert.equal(h.captures.at(-1)!.starts, 1);
   h.time(10_000);
   h.pane.handleInput(RECORD);
   await nextTurn();
-  assert.match(h.render(), /Transcribing…/);
+  assert.match(h.render(), /Transcribing with OpenAI…/);
+  const call = h.transcriber.calls.at(-1)!;
+  assert.equal(call.pcm.length, 160_000);
   h.time(11_000);
-  reservation.result.resolve(text);
+  call.result.resolve(text);
   await nextTurn();
 }
-
-test("speed nudge ignores takes that are too short to judge", () => {
-  assert.equal(needsFasterModel(30, 6), true);
-  assert.equal(needsFasterModel(30, 5), false);
-  assert.equal(needsFasterModel(3, 2), false);
-  assert.equal(needsFasterModel(30, 0.3), false);
-});
 
 test("Try It stays busy during correction, then previews final and original transcripts", async (t) => {
   const correction = new Deferred<string>();
@@ -72,15 +65,15 @@ test("Try It stays busy during correction, then previews final and original tran
   const correcting = h.render();
   assert.match(correcting, /Correcting transcript…/);
   assert.match(correcting, /escape.*cancel/);
-  assert.doesNotMatch(correcting, /raw uncorrected transcript|looks good|Slow on this machine/);
-  for (const input of [RECORD, RECORD, "s", "m", "c", "\r"]) h.pane.handleInput(input);
+  assert.doesNotMatch(correcting, /raw uncorrected transcript|looks good/);
+  for (const input of [RECORD, RECORD, "s", "m", "l", "\r"]) h.pane.handleInput(input);
   await nextTurn();
   assert.equal(h.captures.length, 1);
-  assert.equal(h.service.reservations.length, 1);
+  assert.equal(h.transcriber.calls.length, 1);
   assert.deepEqual(h.results, []);
   assert.match(h.render(), /Correcting transcript…/);
 
-  h.time(90_000); // Long LLM latency must not make the local ASR model look slow.
+  h.time(90_000); // Long LLM latency is not reported as transcription time.
   correction.resolve("Corrected transcript only.");
   await nextTurn();
   const result = h.render();
@@ -88,9 +81,9 @@ test("Try It stays busy during correction, then previews final and original tran
   assert.match(result, /Transcribed 10\.0s of audio in 1\.0s/);
   assert.match(result, /looks good/);
   assert.match(result, /Final transcript:/);
-  assert.match(result, /Original ASR transcript:/);
+  assert.match(result, /Original transcript:/);
   assert.match(result, /raw uncorrected transcript/);
-  assert.doesNotMatch(result, /Correcting transcript…|Slow on this machine/);
+  assert.doesNotMatch(result, /Correcting transcript…/);
   h.pane.handleInput("\r");
   assert.deepEqual(h.results, [{ action: "done" }]);
 });
@@ -102,7 +95,7 @@ test("long original transcripts remain scrollable without overflowing the Try It
   await recordAndTranscribe(h, original);
   const top = h.render();
   assert.match(top, /Final transcript:/);
-  assert.match(top, /Original ASR transcript:/);
+  assert.match(top, /Original transcript:/);
   assert.match(top, /Original line 1 中文/);
   assert.doesNotMatch(top, /Original line 40/);
   h.pane.handleInput("\x1b[F"); // End
@@ -169,9 +162,42 @@ for (const [label, text, enabled] of [["disabled", "uncorrected output", false],
     t.after(() => h.pane.dispose());
     await recordAndTranscribe(h, text);
     assert.equal(calls, 0);
-    assert.doesNotMatch(h.render(), /Correcting transcript|unexpected correction|Original ASR transcript|Final transcript:/);
+    assert.doesNotMatch(h.render(), /Correcting transcript|unexpected correction|Original transcript|Final transcript:/);
     assert.match(h.render(), enabled ? /No speech detected/ : /uncorrected output/);
     h.pane.handleInput(ESC);
     assert.deepEqual(h.results, [{ action: "done" }]);
   });
 }
+
+test("Try It shows upload failures and can retry with the same settings", async (t) => {
+  const h = harness(async (text) => text, false);
+  t.after(() => h.pane.dispose());
+  h.pane.handleInput(RECORD);
+  await nextTurn();
+  h.pane.handleInput(RECORD);
+  await nextTurn();
+  h.transcriber.calls[0]!.result.reject(new Error("OpenAI rejected the API key. Check its permissions and billing."));
+  await nextTurn();
+  const failed = h.render();
+  assert.match(failed, /Transcription failed/);
+  assert.match(failed, /OpenAI rejected the API key/);
+  assert.match(failed, /try again/);
+  h.pane.handleInput(RECORD);
+  await nextTurn();
+  assert.equal(h.captures.length, 2);
+  h.pane.handleInput(RECORD);
+  await nextTurn();
+  assert.equal(h.transcriber.calls.length, 2);
+  assert.equal(h.transcriber.calls[1]!.settings, h.transcriber.calls[0]!.settings);
+  h.transcriber.calls[1]!.result.resolve("second take");
+  await nextTurn();
+  assert.match(h.render(), /second take/);
+});
+
+test("Try It shows the language and leaves to change it", async (t) => {
+  const h = harness(async (text) => text, false);
+  t.after(() => h.pane.dispose());
+  assert.match(h.render(), /Language:\s+English \(l to change\)/);
+  h.pane.handleInput("l");
+  assert.deepEqual(h.results, [{ action: "language" }]);
+});

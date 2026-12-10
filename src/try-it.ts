@@ -7,15 +7,14 @@ import {
   type TUI,
 } from "@earendil-works/pi-tui";
 import { createMicrophoneCapture, testMicrophonePermission } from "./audio.js";
-import { getCatalogModel } from "./catalog.js";
 import { DictationController, type DictationControllerOptions } from "./dictation-controller.js";
 import { microphoneSummary } from "./microphone-picker.js";
 import { matchesShortcut, VoiceKeys } from "./keybindings.js";
-import { COMFORTABLE_REAL_TIME_FACTOR } from "./recommendations.js";
 import { createTranscriptPostProcessor } from "./post-processing.js";
 import type { TranscribeSettings } from "./settings.js";
 import { displayShortcut } from "./shortcut-core.js";
-import { TranscriptionService } from "./transcription-service.js";
+import { createContextTranscriber, type Transcriber } from "./transcriber.js";
+import { transcriptionLanguageSummary } from "./languages.js";
 import { TranscriptPreview } from "./transcript-preview.js";
 import { editorBorder, onboardingHeader, PANEL_PADDING, panelBorder, paneRowBudget } from "./ui-components.js";
 import {
@@ -39,21 +38,7 @@ export type TryItResult =
   | { action: "skip" }
   | { action: "shortcut" }
   | { action: "microphone" }
-  | { action: "model" };
-
-/** Shorter takes are dominated by fixed costs and say little about speed. */
-const MIN_SPEECH_SECONDS_TO_JUDGE = 5;
-
-export function realTimeFactor(speechSeconds: number, transcribeSeconds: number): number {
-  return speechSeconds / Math.max(transcribeSeconds, 0.05);
-}
-
-export function needsFasterModel(speechSeconds: number, transcribeSeconds: number): boolean {
-  return (
-    speechSeconds >= MIN_SPEECH_SECONDS_TO_JUDGE &&
-    realTimeFactor(speechSeconds, transcribeSeconds) < COMFORTABLE_REAL_TIME_FACTOR
-  );
-}
+  | { action: "language" };
 
 /** Presentation and navigation only; native resources belong to the controller. */
 export class TryItPane implements Component {
@@ -66,22 +51,22 @@ export class TryItPane implements Component {
   private closed = false;
   private showMacPermissionNote: boolean;
   private recordingAttempted = false;
-  private modelPreparationScheduled = false;
 
   constructor(
     private readonly tui: TUI,
     private readonly theme: UiTheme,
     keybindings: KeybindingsManager,
     private readonly settings: TranscribeSettings,
-    service: Pick<TranscriptionService, "reserveDictation">,
+    transcribe: Transcriber,
     private readonly done: (result: TryItResult) => void,
     options: TryItPaneOptions = { createCapture: createMicrophoneCapture },
   ) {
     this.keys = new VoiceKeys(keybindings);
     this.preview = new TranscriptPreview(this.keys);
     this.showMacPermissionNote = options.showMacPermissionNote ?? false;
-    this.dictation = new DictationController(service, {
+    this.dictation = new DictationController({
       createCapture: options.createCapture,
+      transcribe,
       now: options.now,
       postProcess: options.postProcess,
       onChange: () => this.refresh(),
@@ -115,19 +100,9 @@ export class TryItPane implements Component {
   }
 
   render(width: number): string[] {
-    // The native backend performs some synchronous first-use initialization.
-    // Start it only after this first render has put Try It on screen, so the
-    // model picker never looks stuck while the next model is being prepared.
-    if (!this.modelPreparationScheduled) {
-      this.modelPreparationScheduled = true;
-      setImmediate(() => {
-        if (!this.closed && !this.disposed) this.dictation.prepare(this.settings);
-      });
-    }
-
     const state = this.dictation.state;
     const shortcut = displayShortcut(this.settings.shortcut);
-    const modelName = getCatalogModel(this.settings.model.id)?.name ?? this.settings.model.id;
+    const languageName = transcriptionLanguageSummary(this.settings.transcriptionLanguage);
     const title = "Try it";
     const fg = (color: Parameters<UiTheme["fg"]>[0], text: string) => this.theme.fg(color, text);
     const text = (value: string) => new Text(value, PANEL_PADDING, 0).render(width);
@@ -138,15 +113,9 @@ export class TryItPane implements Component {
     if (state.phase === "listening") {
       activity = renderMeterLine(this.theme, {
         bands: this.analyzer.bands, elapsedMs: this.dictation.elapsedMs,
-        modelState: this.dictation.modelState,
       });
-    } else if (
-      (state.phase === "idle" || state.phase === "ready") &&
-      this.dictation.modelState === "loading"
-    ) {
-      activity = fg("muted", `Loading ${modelName}… You can start recording now.`);
     } else if (state.phase === "transcribing" || state.phase === "post-processing") {
-      activity = fg("accent", state.phase === "post-processing" ? "Correcting transcript…" : "Transcribing…");
+      activity = fg("accent", state.phase === "post-processing" ? "Correcting transcript…" : "Transcribing with OpenAI…");
     } else if (state.phase === "starting") {
       activity = fg("muted", "Starting microphone…");
     } else if (state.phase === "cancelling") {
@@ -154,14 +123,11 @@ export class TryItPane implements Component {
     } else if (state.phase === "result") {
       const { text: transcript, originalText, speechSeconds, transcribeSeconds } = state.result;
       content = originalText !== undefined
-        ? `Final transcript:\n${transcript}\n\nOriginal ASR transcript:\n${originalText}`
+        ? `Final transcript:\n${transcript}\n\nOriginal transcript:\n${originalText}`
         : transcript || fg("muted", "No speech detected");
       activity = fg("muted", formatTranscriptionSummary(speechSeconds, transcribeSeconds));
-      if (needsFasterModel(speechSeconds, transcribeSeconds)) {
-        details = fg("warning", `Slow on this machine? Press ${this.keys.keyText("voice.tryIt.model")} to try another model.`);
-      }
     } else if (state.phase === "error") {
-      activity = fg("error", state.stage === "model" ? "Could not load the model" : state.stage === "capture" ? "Microphone capture failed" : "Transcription failed");
+      activity = fg("error", state.stage === "capture" ? "Microphone capture failed" : "Transcription failed");
       const message = state.cause instanceof Error ? state.cause.message : String(state.cause);
       details = fg("error", message);
       if (state.stage === "capture" && process.platform === "darwin") {
@@ -219,7 +185,7 @@ export class TryItPane implements Component {
         ...permission,
         ...render(setting("Shortcut", shortcut, this.keys.keyText("voice.tryIt.shortcut"), compact)),
         ...render(setting("Microphone", microphoneSummary(this.settings.microphone), this.keys.keyText("voice.tryIt.microphone"), compact)),
-        ...render(setting("Model", modelName, this.keys.keyText("voice.tryIt.model"), compact)),
+        ...render(setting("Language", languageName, this.keys.keyText("voice.tryIt.language"), compact)),
         ...(compact ? [] : [""]),
         ...text(hints),
         ...(compact ? [] : [""]),
@@ -274,7 +240,7 @@ export class TryItPane implements Component {
     if (matchesShortcut(data, this.settings.shortcut)) {
       if (phase === "listening") {
         void this.dictation.stop();
-      } else if (["idle", "ready", "result", "error"].includes(phase)) {
+      } else if (["idle", "result", "error"].includes(phase)) {
         this.start();
       }
       return;
@@ -287,7 +253,7 @@ export class TryItPane implements Component {
       }
       return;
     }
-    if (!["idle", "ready", "result", "error"].includes(phase)) return;
+    if (!["idle", "result", "error"].includes(phase)) return;
     if ((phase === "result" || phase === "error") && this.preview.handleInput(data)) {
       this.refresh();
       return;
@@ -300,8 +266,8 @@ export class TryItPane implements Component {
       this.leave({ action: "microphone" });
     } else if (this.keys.matches(data, "voice.tryIt.shortcut")) {
       this.leave({ action: "shortcut" });
-    } else if (this.keys.matches(data, "voice.tryIt.model")) {
-      this.leave({ action: "model" });
+    } else if (this.keys.matches(data, "voice.tryIt.language")) {
+      this.leave({ action: "language" });
     }
   }
 
@@ -313,14 +279,12 @@ export class TryItPane implements Component {
 
 export async function tryVoice(ctx: ExtensionContext, settings: TranscribeSettings): Promise<TryItResult | undefined> {
   // This can take up to its subprocess timeout on macOS. Let it finish after
-  // the Try It pane has replaced the model picker instead of blocking between
-  // the two panes.
+  // the Try It pane is on screen instead of blocking between panes.
   const microphonePermission = testMicrophonePermission();
-  const service = new TranscriptionService();
   let pane: TryItPane | undefined;
   try {
     return await ctx.ui.custom<TryItResult>((tui, theme, keybindings, done) =>
-      (pane = new TryItPane(tui, theme, keybindings, settings, service, done, {
+      (pane = new TryItPane(tui, theme, keybindings, settings, createContextTranscriber(ctx), done, {
         createCapture: createMicrophoneCapture,
         postProcess: createTranscriptPostProcessor(ctx),
         microphonePermission,
@@ -328,6 +292,5 @@ export async function tryVoice(ctx: ExtensionContext, settings: TranscribeSettin
     );
   } finally {
     await pane?.dispose();
-    await service.shutdown();
   }
 }

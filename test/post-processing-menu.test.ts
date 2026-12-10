@@ -3,20 +3,17 @@ import { mkdir, readFile, readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { initTheme, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { CATALOG_MODELS } from "../src/catalog.js";
-import { CatalogModelPicker } from "../src/model-picker.js";
 import { postProcessingSummary } from "../src/post-processing-menu.js";
 import type { PostProcessingReasoningLevel } from "../src/post-processing-reasoning.js";
 import { showSettingsMenu } from "../src/settings-menu.js";
 import {
   DEFAULT_POST_PROCESSING_PROMPT,
+  defaultSettings,
   readSettings,
-  settingsForModel,
   writeSettings,
   type PostProcessingSettings,
 } from "../src/settings.js";
 import { SingleSelectPicker } from "../src/ui-components.js";
-import { cacheCatalogModel, isolatedModelCache } from "./model-cache-helper.js";
 import { isolatedSettings, scriptedSettingsContext } from "./post-processing-helper.js";
 
 type Step = Parameters<typeof scriptedSettingsContext>[0][number];
@@ -42,9 +39,7 @@ const sessionIndependentApi = new Proxy({} as ExtensionAPI, {
 });
 
 function settings(postProcessing?: PostProcessingSettings) {
-  return settingsForModel("parakeet-unified-en-0.6b", "/tmp/asr-model", {
-    preferredLanguages: ["en"], postProcessing,
-  });
+  return defaultSettings({ transcriptionLanguage: "en", postProcessing });
 }
 
 function selectRow(index: number, title: RegExp, check?: () => void | Promise<void>): Step {
@@ -60,7 +55,7 @@ function selectRow(index: number, title: RegExp, check?: () => void | Promise<vo
   };
 }
 
-const enterPostProcessing = () => selectRow(3, /Pi Voice settings[\s\S]*Post-processing/);
+const enterPostProcessing = () => selectRow(4, /Pi Voice settings[\s\S]*Post-processing/);
 const action = (name: Action, check?: () => void | Promise<void>) =>
   selectRow(
     ["toggle", "model", "reasoning", "prompt", "reset-prompt"].indexOf(name),
@@ -515,33 +510,4 @@ test("failed model, reasoning, enable, and enabled model-switch saves leave all 
     assert.match(script.notifications[0]!.message, /Could not save settings/);
     assert.deepEqual(await readdir(directory), ["pi-voice.json"]);
   }
-});
-
-test("the settings model picker forwards post-processing and reasoning through ASR switches", async (t) => {
-  isolatedSettings(t);
-  const configured = settings({ enabled: true, model, reasoning: "low", prompt: "Keep my correction prompt" });
-  await writeSettings(configured);
-  const cache = isolatedModelCache(t);
-  const target = CATALOG_MODELS.find((candidate) => candidate.id !== configured.model.id)!;
-  cacheCatalogModel(cache, target);
-  const original = structuredClone(configured.postProcessing);
-  const script = scriptedSettingsContext([
-    selectRow(1, /Pi Voice settings/),
-    {
-      type: "custom",
-      run: (pane) => {
-        assert.ok(pane instanceof CatalogModelPicker);
-        pane.handleInput(target.id);
-        pane.handleInput("\r");
-        pane.handleInput("\x1b"); // Clear search.
-        pane.handleInput("\x1b"); // Exit after the pending commit.
-      },
-    },
-    closePane,
-  ]);
-  assert.equal(await showSettingsMenu(sessionIndependentApi, script.ctx, configured, configured.shortcut), false);
-  script.assertFinished();
-  assert.equal(configured.model.id, target.id);
-  assert.deepEqual(configured.postProcessing, original);
-  assert.deepEqual((await readSettings()).settings, configured);
 });

@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { DictationControllerOptions } from "./dictation-controller.js";
+import { applyDictionaryAliases } from "./dictionary.js";
 import type { PostProcessingSettings } from "./settings.js";
 import {
   isPostProcessingReasoningLevel,
@@ -112,7 +113,7 @@ export async function postProcessTranscript(
     signal.throwIfAborted();
     const reason = error instanceof Error ? error.message : String(error);
     try {
-      options.onWarning?.(`Transcript correction failed: ${reason}. Using the original ASR transcript.`);
+      options.onWarning?.(`Transcript correction failed: ${reason}. Using the original transcript.`);
     } catch { /* A notification failure must not lose the transcript either. */ }
     return text;
   } finally {
@@ -125,8 +126,12 @@ export async function postProcessTranscript(
 export function createTranscriptPostProcessor(
   ctx: ExtensionContext,
 ): NonNullable<DictationControllerOptions["postProcess"]> {
-  return (text, settings, signal) => postProcessTranscript(
-    text, settings.postProcessing, ctx.modelRegistry, signal,
-    { onWarning: (message) => ctx.ui.notify(message, "warning") },
+  // The LLM may undo dictionary spellings; reapply them, as t3code does.
+  return async (text, settings, signal) => applyDictionaryAliases(
+    await postProcessTranscript(
+      text, settings.postProcessing, ctx.modelRegistry, signal,
+      { onWarning: (message) => ctx.ui.notify(message, "warning") },
+    ),
+    settings.dictionary,
   );
 }

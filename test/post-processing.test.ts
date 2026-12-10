@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { test } from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Deferred } from "../src/deferred.js";
+import { Deferred } from "./deferred.js";
 import { createTranscriptPostProcessor, postProcessTranscript } from "../src/post-processing.js";
-import { settingsForModel, type PostProcessingSettings } from "../src/settings.js";
+import { defaultSettings, type PostProcessingSettings } from "../src/settings.js";
 import { nextTurn } from "./helpers.js";
 
 type Registry = ExtensionContext["modelRegistry"];
@@ -97,7 +97,7 @@ class FakeRegistry {
   assertFallback(reason: RegExp): void {
     assert.equal(this.warnings.length, 1);
     assert.match(this.warnings[0]!, reason);
-    assert.match(this.warnings[0]!, /Using the original ASR transcript/);
+    assert.match(this.warnings[0]!, /Using the original transcript/);
   }
 }
 
@@ -330,7 +330,7 @@ for (const selected of [undefined, { provider: "different-provider", id: model.i
   });
 }
 
-test("missing registered provider warns and preserves the raw ASR result", async () => {
+test("missing registered provider warns and preserves the raw transcription result", async () => {
   const h = new FakeRegistry();
   h.providerAvailable = false;
   assert.equal(await h.process(), raw);
@@ -367,7 +367,7 @@ for (const [label, content] of [
   ["blank text", [{ type: "text", text: " \n\t " }]],
   ["thinking only", [{ type: "thinking", thinking: "This is not the corrected transcript" }]],
 ] satisfies [string, Response["content"]][]) {
-  test(`${label} output warns and falls back without losing whitespace in the ASR text`, async () => {
+  test(`${label} output warns and falls back without losing whitespace in the transcript`, async () => {
     const h = new FakeRegistry();
     h.result = async () => response({ content });
     assert.equal(await h.process(), raw);
@@ -417,7 +417,7 @@ test("successful correction cleans up its timeout and cancellation listener", as
   assert.deepEqual(h.warnings, []);
 });
 
-test("a throwing notification cannot discard a successful ASR transcript", async () => {
+test("a throwing notification cannot discard a successful transcript", async () => {
   const h = new FakeRegistry();
   h.result = async () => { throw "Provider failure without Error"; };
   let warnings = 0;
@@ -447,7 +447,7 @@ test("context adapter uses the current registry/settings, never the session mode
     },
   } as unknown as ExtensionContext;
   const process = createTranscriptPostProcessor(ctx);
-  const transcriptionSettings = settingsForModel("parakeet-unified-en-0.6b", "/tmp/asr-only", { postProcessing: settings });
+  const transcriptionSettings = defaultSettings({ postProcessing: settings });
   assert.equal(await process(raw, transcriptionSettings, new AbortController().signal), "Bonjour le monde.");
   assert.deepEqual(first.lookups, [[model.provider, model.id]]);
   ctx.modelRegistry = second.registry;
@@ -466,5 +466,5 @@ test("context adapter uses the current registry/settings, never the session mode
   assert.equal(await process(raw, updated, new AbortController().signal), raw);
   assert.equal(notifications.length, 1);
   assert.equal(notifications[0]!.type, "warning");
-  assert.match(notifications[0]!.message, /New registry failed.*Using the original ASR transcript/);
+  assert.match(notifications[0]!.message, /New registry failed.*Using the original transcript/);
 });
