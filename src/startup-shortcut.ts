@@ -11,7 +11,7 @@ export function readShortcutForRegistration(): string {
   for (const path of [settingsPath(), legacySettingsPath()]) {
     try {
       const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-      if (!isObject(parsed) || parsed.version !== 1 || typeof parsed.shortcut !== "string") {
+      if (!isObject(parsed) || (parsed.version !== 1 && parsed.version !== 2) || typeof parsed.shortcut !== "string") {
         return DEFAULT_SHORTCUT;
       }
       return normalizeShortcut(parsed.shortcut) ?? DEFAULT_SHORTCUT;

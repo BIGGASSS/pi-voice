@@ -4,13 +4,13 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { getKeybindings } from "@earendil-works/pi-tui";
-import { existsSync } from "node:fs";
+import { unlink } from "node:fs/promises";
 import { DictationController } from "./dictation-controller.js";
 import { VoiceKeys } from "./keybindings.js";
 import { createTranscriptPostProcessor } from "./post-processing.js";
 import type { TranscribeSettings } from "./settings.js";
 import { displayShortcut } from "./shortcut-core.js";
-import { TranscriptionService } from "./transcription-service.js";
+import { createContextTranscriber, resolveOpenAIApiKey } from "./transcriber.js";
 import type { RecordingMeter } from "./visualizer.js";
 
 type ActiveRecording = {
@@ -23,7 +23,6 @@ const COMPLETION_WIDGET_MS = 5_000;
 const READY_WIDGET_MS = 20_000;
 
 export type PiVoiceRuntime = {
-  readonly service: TranscriptionService;
   toggleCapture(ctx: ExtensionContext): Promise<void>;
   showSettings(ctx: ExtensionCommandContext): Promise<void>;
   replayOnboarding(ctx: ExtensionCommandContext): Promise<void>;
@@ -45,7 +44,7 @@ function captureErrorMessage(error: unknown): string {
 
 function transcriptionErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  return `Local transcription failed: ${message}`;
+  return `Transcription failed: ${message}`;
 }
 
 export function createPiVoiceRuntime(
@@ -62,9 +61,10 @@ export function createPiVoiceRuntime(
   let settingsLoaded = false;
   let settingsReadWarning: string | undefined;
   let settingsWarningShown = false;
+  /** Settings from the local-model version need cloud consent before first use. */
+  let upgradingFromLocal = false;
   let audioModulePromise: Promise<typeof import("./audio.js")> | undefined;
   let visualizerModulePromise: Promise<typeof import("./visualizer.js")> | undefined;
-  const transcriptionService = new TranscriptionService();
 
   function loadAudio(): Promise<typeof import("./audio.js")> {
     return (audioModulePromise ??= import("./audio.js"));
@@ -86,6 +86,7 @@ export function createPiVoiceRuntime(
     settings = configured;
     settingsLoaded = true;
     settingsReadWarning = undefined;
+    upgradingFromLocal = false;
   }
 
   async function notifyReady(ctx: ExtensionContext, configured: TranscribeSettings): Promise<void> {
@@ -96,7 +97,7 @@ export function createPiVoiceRuntime(
       ? `run /reload, then ${displayShortcut(configured.shortcut)} to talk`
       : `${displayShortcut(configured.shortcut)} to talk`;
     const command = "/voice-settings";
-    const commandDescription = "to change settings and download new models";
+    const commandDescription = "to change the language, dictionary, and other settings";
     const summary = `${command} ${commandDescription}`;
 
     // The TUI renders a success-colored widget in the meter slot so the user
@@ -121,6 +122,7 @@ export function createPiVoiceRuntime(
     settingsLoaded = true;
     settings = result.settings;
     settingsReadWarning = result.warning;
+    upgradingFromLocal = result.migratedFromLocal === true;
   }
 
   async function configureFirstRun(
@@ -128,25 +130,6 @@ export function createPiVoiceRuntime(
   ): Promise<TranscribeSettings | undefined> {
     const { runOnboarding } = await import("./onboarding.js");
     const configured = await runOnboarding(ctx, registeredShortcut);
-    if (configured) rememberSettings(configured);
-    return configured;
-  }
-
-  async function configureModel(
-    ctx: ExtensionContext,
-    previous: TranscribeSettings,
-  ): Promise<TranscribeSettings | undefined> {
-    const { runModelSelection } = await import("./onboarding.js");
-    const configured = await runModelSelection(ctx, {
-      shortcut: previous.shortcut,
-      preferredLanguages: previous.preferredLanguages,
-      transcriptionLanguage: previous.transcriptionLanguage,
-      chineseOutput: previous.chineseOutput,
-      postProcessing: previous.postProcessing,
-      currentModelId: previous.model.id,
-      microphone: previous.microphone,
-      postActivation: "advance",
-    });
     if (configured) rememberSettings(configured);
     return configured;
   }
@@ -159,27 +142,36 @@ export function createPiVoiceRuntime(
       settingsWarningShown = true;
       ctx.ui.notify(settingsReadWarning, "warning");
     }
-
-    if (settings && existsSync(settings.model.path)) {
-      return { configured: settings, completedFirstRun: false };
-    }
-
-    const previous = settings;
-    if (settings) {
+    if (settings && upgradingFromLocal) {
+      const { confirmCloudTranscription } = await import("./onboarding.js");
+      if (!await confirmCloudTranscription(ctx, "Pi Voice now transcribes with OpenAI")) {
+        return { completedFirstRun: false };
+      }
+      const { writeSettings } = await import("./settings.js");
+      const { legacySettingsPath } = await import("./settings-path.js");
+      try {
+        await writeSettings(settings);
+        // Retire the pre-rename file so it can't resurface if pi-voice.json is deleted.
+        await unlink(legacySettingsPath()).catch(() => undefined);
+      } catch (error) {
+        ctx.ui.notify(
+          `Could not save settings: ${error instanceof Error ? error.message : String(error)}`,
+          "error",
+        );
+        return { completedFirstRun: false };
+      }
+      upgradingFromLocal = false;
       ctx.ui.notify(
-        `Configured model file is missing: ${settings.model.path}. Choose a model again; nothing will be downloaded without confirmation.`,
-        "warning",
+        "Your shortcut, microphone, and correction settings were kept. Local models are no longer used.",
+        "info",
       );
-      settings = undefined;
     }
+    if (settings) return { configured: settings, completedFirstRun: false };
 
-    const configured = previous
-      ? await configureModel(ctx, previous)
-      : await configureFirstRun(ctx);
+    const configured = await configureFirstRun(ctx);
     if (configured) await notifyReady(ctx, configured);
-    return { configured, completedFirstRun: previous === undefined && configured !== undefined };
+    return { configured, completedFirstRun: configured !== undefined };
   }
-
 
   function listenForCancel(ctx: ExtensionContext): void {
     stopListening?.();
@@ -260,7 +252,7 @@ export function createPiVoiceRuntime(
     recording = undefined;
     active.meter.stop({ clearWidget: false });
     const cancelKeys = new VoiceKeys(getKeybindings()).keyText("voice.dictation.cancel");
-    showTranscribeStatus(ctx, "Transcribing…", { cancelKeys });
+    showTranscribeStatus(ctx, "Transcribing with OpenAI…", { cancelKeys });
     let keepCompletionVisible = false;
     try {
       const result = await active.dictation.stop();
@@ -301,15 +293,21 @@ export function createPiVoiceRuntime(
         return;
       }
     }
+    // Fail before recording rather than after the user has spoken.
+    const key = await resolveOpenAIApiKey(ctx.modelRegistry);
+    if (!key.ok) {
+      ctx.ui.notify(key.error.message, "error");
+      return;
+    }
     const { RecordingMeter, showTranscribeStatus } = await loadVisualizer();
     if (shuttingDown) return;
     const meter = new RecordingMeter();
-    const controller = new DictationController(transcriptionService, {
+    const controller = new DictationController({
       createCapture: createMicrophoneCapture,
+      transcribe: createContextTranscriber(ctx),
       onFrame: (frame) => meter.push(frame),
       postProcess: createTranscriptPostProcessor(ctx),
       onChange: (state) => {
-        meter.setModelState(controller.modelState);
         if (state.phase === "post-processing") {
           showTranscribeStatus(ctx, "Correcting transcript…", {
             cancelKeys: new VoiceKeys(getKeybindings()).keyText("voice.dictation.cancel"),
@@ -334,7 +332,6 @@ export function createPiVoiceRuntime(
         action: `${displayShortcut(registeredShortcut)} to transcribe`,
         discard: `${cancelKeys} to discard`,
       });
-      meter.setModelState(controller.modelState);
       recording = { dictation: controller, meter };
       listenForCancel(ctx);
     } catch (error) {
@@ -365,7 +362,7 @@ export function createPiVoiceRuntime(
     // frame, and the meter replaces plain lines without a component swap.
     const { clearTranscribeWidget, showTranscribeStatus } = await loadVisualizer();
     await loadSettingsOnce();
-    if (settings && existsSync(settings.model.path)) {
+    if (settings && !upgradingFromLocal) {
       showTranscribeStatus(ctx, "Starting microphone…");
     } else {
       // Setup panes replace only the editor, so a status line set here or by
@@ -415,7 +412,7 @@ export function createPiVoiceRuntime(
     let reload = false;
     await runExclusive(ctx, async () => {
       await loadSettingsOnce();
-      const hadConfiguration = Boolean(settings && existsSync(settings.model.path));
+      const hadConfiguration = settings !== undefined;
       const { configured } = await ensureSettings(ctx);
       if (!configured) return;
       if (!hadConfiguration) {
@@ -448,6 +445,7 @@ export function createPiVoiceRuntime(
       const configured = await runOnboarding(
         ctx,
         settings?.shortcut ?? registeredShortcut,
+        settings,
       );
       if (!configured) return;
       rememberSettings(configured);
@@ -466,7 +464,6 @@ export function createPiVoiceRuntime(
     await Promise.all([
       disposal,
       operation?.catch(() => undefined),
-      transcriptionService.shutdown().catch(() => undefined),
     ]);
     recording = undefined;
     dictation = undefined;
@@ -477,7 +474,6 @@ export function createPiVoiceRuntime(
   }
 
   return {
-    service: transcriptionService,
     toggleCapture,
     showSettings,
     replayOnboarding,

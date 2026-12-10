@@ -4,13 +4,13 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { testMicrophonePermission } from "./audio.js";
-import { displayLanguage, getCatalogModel } from "./catalog.js";
-import { chineseOutputSummary, isChineseLanguage } from "./chinese.js";
 import {
-  chooseLanguages,
-  createTranscriptionLanguagePicker,
-  transcriptionLanguageSummary,
-} from "./model-picker.js";
+  dictionarySummary,
+  formatDictionary,
+  parseDictionary,
+} from "./dictionary.js";
+import { chooseTranscriptionLanguage } from "./language-picker.js";
+import { transcriptionLanguageSummary } from "./languages.js";
 import {
   chooseMicrophone,
   microphonePermissionSummary,
@@ -18,17 +18,12 @@ import {
   microphoneSummary,
   type MicrophonePermission,
 } from "./microphone-picker.js";
-import { runModelSelection } from "./onboarding.js";
+import { OPENAI_TRANSCRIPTION_MODEL } from "./openai-transcription.js";
 import { postProcessingSummary, showPostProcessingMenu } from "./post-processing-menu.js";
-import {
-  writeSettings,
-  type ChineseOutput,
-  type MicrophoneSetting,
-  type TranscribeSettings,
-  type TranscriptionLanguage,
-} from "./settings.js";
+import { writeSettings, type TranscribeSettings } from "./settings.js";
 import { displayShortcut } from "./shortcut-core.js";
 import { createShortcutPicker } from "./shortcuts.js";
+import { resolveOpenAIApiKey, type ApiKeyResolution } from "./transcriber.js";
 import {
   padToWidth,
   SingleSelectPicker,
@@ -42,10 +37,10 @@ const SETTINGS_LABEL_WIDTH = 25;
 const SETTINGS_ROW_OVERHEAD = SETTINGS_LABEL_WIDTH + 6;
 
 type SettingsAction =
-  | "preferred-languages"
-  | "model"
+  | "api-key"
   | "transcription-language"
-  | "chinese-output"
+  | "dictionary"
+  | "filler-words"
   | "post-processing"
   | "microphone"
   | "shortcut";
@@ -56,14 +51,10 @@ type SettingsHomeChoice = SingleSelectChoice<SettingsAction> & {
   alert?: boolean;
 };
 
-function preferredLanguagesSummary(languages: readonly string[]): string {
-  const names = languages.map(displayLanguage);
-  const visible = names.slice(0, 3).join(", ");
-  return names.length > 3 ? `${visible} +${names.length - 3}` : visible;
-}
-
-function languagesEqual(left: readonly string[], right: readonly string[]): boolean {
-  return left.join("\0") === right.join("\0");
+export function apiKeySummary(key: ApiKeyResolution): string {
+  if (key.ok) return key.source === "env" ? "✓ OPENAI_API_KEY" : "✓ Pi OpenAI credential";
+  if (key.error.reason === "oauth-only") return "✗ ChatGPT sign-in only";
+  return key.error.reason === "custom-endpoint" ? "✗ Custom endpoint key" : "✗ Not configured";
 }
 
 async function saveUpdatedSettings(
@@ -89,40 +80,35 @@ async function saveUpdatedSettings(
 function settingsHomeChoices(
   configured: TranscribeSettings,
   permission: MicrophonePermission,
+  key: ApiKeyResolution,
 ): SettingsHomeChoice[] {
-  const model = getCatalogModel(configured.model.id)!;
   const choices: SettingsHomeChoice[] = [
     {
-      value: "preferred-languages",
-      label: "Preferred languages",
-      summary: preferredLanguagesSummary(configured.preferredLanguages),
-      description: "Languages you speak, used to rank and recommend transcription models",
-    },
-    {
-      value: "model",
-      label: "Model",
-      summary: model.name,
-      description: "Switch between downloaded models, or download a new one",
+      value: "api-key",
+      label: "OpenAI API key",
+      summary: apiKeySummary(key),
+      alert: !key.ok,
+      description: `Recordings are uploaded to OpenAI (${OPENAI_TRANSCRIPTION_MODEL}) using Pi's OpenAI API key or OPENAI_API_KEY`,
     },
     {
       value: "transcription-language",
       label: "Transcription language",
-      summary: transcriptionLanguageSummary(configured.transcriptionLanguage, model),
-      description: "Language expected in recordings, or automatic detection when supported",
+      summary: transcriptionLanguageSummary(configured.transcriptionLanguage),
+      description: "Language expected in recordings, or automatic detection",
+    },
+    {
+      value: "dictionary",
+      label: "Dictionary",
+      summary: dictionarySummary(configured.dictionary),
+      description: "Names and jargon sent to OpenAI as hints, plus misheard spellings to replace",
+    },
+    {
+      value: "filler-words",
+      label: "Remove filler words",
+      summary: configured.removeFillerWords ? "On" : "Off",
+      description: "Remove hesitations such as \"uh\" and \"hmm\" from transcripts",
     },
   ];
-
-  if (
-    isChineseLanguage(configured.transcriptionLanguage) ||
-    configured.preferredLanguages.some(isChineseLanguage)
-  ) {
-    choices.push({
-      value: "chinese-output",
-      label: "Chinese output",
-      summary: chineseOutputSummary(configured.chineseOutput),
-      description: "Character style used for Chinese transcripts",
-    });
-  }
 
   choices.push(
     {
@@ -163,9 +149,10 @@ async function showSettingsHome(
   ctx: ExtensionContext,
   configured: TranscribeSettings,
   permission: MicrophonePermission,
+  key: ApiKeyResolution,
 ): Promise<SettingsAction | undefined> {
   return ctx.ui.custom<SettingsAction | undefined>((tui, theme, keybindings, done) => {
-    const choices = settingsHomeChoices(configured, permission);
+    const choices = settingsHomeChoices(configured, permission, key);
     const rows = new Map(choices.map((choice) => [choice.value, choice]));
     return new SingleSelectPicker(
       tui,
@@ -198,57 +185,34 @@ async function showSettingsHome(
   });
 }
 
-async function chooseChineseOutput(
-  ctx: ExtensionContext,
-  current: ChineseOutput,
-): Promise<ChineseOutput | undefined> {
-  const choices: SingleSelectChoice<ChineseOutput>[] = [
-    {
-      value: "simplified",
-      label: "Simplified",
-      description: "Convert Chinese transcripts to simplified characters",
-    },
-    {
-      value: "traditional-taiwan",
-      label: "Traditional (Taiwan)",
-      description: "Use traditional characters and Taiwan conventions",
-    },
-    {
-      value: "traditional-hong-kong",
-      label: "Traditional (Hong Kong)",
-      description: "Use traditional characters and Hong Kong conventions",
-    },
-  ];
-  return ctx.ui.custom<ChineseOutput | undefined>((tui, theme, keybindings, done) =>
-    new SingleSelectPicker(
-      tui,
-      theme,
-      keybindings,
-      choices,
-      current,
-      { title: "Choose Chinese output", cancelLabel: "back" },
-      done,
-    ),
-  );
+export function showApiKeyHelp(ctx: ExtensionContext, key: ApiKeyResolution): void {
+  if (key.ok) {
+    const source = key.source === "env"
+      ? "the OPENAI_API_KEY environment variable"
+      : "Pi's OpenAI credential";
+    ctx.ui.notify(
+      `Pi Voice uploads recordings to OpenAI using ${source}. Use /login or /logout to change Pi's credential.`,
+      "info",
+    );
+    return;
+  }
+  ctx.ui.notify(key.error.message, "warning");
 }
 
-async function chooseTranscriptionLanguage(
+async function editDictionary(
   ctx: ExtensionContext,
   configured: TranscribeSettings,
-): Promise<TranscriptionLanguage | undefined> {
-  const model = getCatalogModel(configured.model.id)!;
-  return ctx.ui.custom<TranscriptionLanguage | undefined>(
-    (tui, theme, keybindings, done) =>
-      createTranscriptionLanguagePicker(
-        tui,
-        theme,
-        keybindings,
-        model,
-        configured.transcriptionLanguage,
-        configured.preferredLanguages,
-        done,
-      ),
-  );
+): Promise<TranscribeSettings["dictionary"] | undefined> {
+  const edited = await ctx.ui.editor("Pi Voice dictionary", formatDictionary(configured.dictionary));
+  if (edited === undefined) return undefined;
+  const { entries, dropped } = parseDictionary(edited);
+  if (dropped > 0) {
+    ctx.ui.notify(
+      `Skipped ${dropped} duplicate, overlong, or excess ${dropped === 1 ? "spelling" : "spellings"}`,
+      "warning",
+    );
+  }
+  return entries;
 }
 
 async function chooseShortcut(
@@ -305,77 +269,59 @@ export async function showSettingsMenu(
   let reload = configured.shortcut !== registeredShortcut;
   // Checked on open and refreshed whenever the Microphone row is activated,
   // where access problems are surfaced and fixed.
-  let permission = await testMicrophonePermission();
+  let [permission, key] = await Promise.all([
+    testMicrophonePermission(),
+    resolveOpenAIApiKey(ctx.modelRegistry),
+  ]);
   while (true) {
-    const action = await showSettingsHome(ctx, configured, permission);
+    const action = await showSettingsHome(ctx, configured, permission, key);
     if (!action) return reload;
 
-    if (action === "preferred-languages") {
-      const selection = await chooseLanguages(ctx, configured.preferredLanguages, {
-        cancelLabel: "back",
-      });
-      if (!selection || languagesEqual(selection.languages, configured.preferredLanguages)) {
-        continue;
-      }
-      await saveUpdatedSettings(
-        ctx,
-        configured,
-        { ...configured, preferredLanguages: selection.languages },
-        "Preferred languages saved",
-      );
-      continue;
-    }
-
-    if (action === "model") {
-      const updated = await runModelSelection(ctx, {
-        shortcut: configured.shortcut,
-        preferredLanguages: configured.preferredLanguages,
-        transcriptionLanguage: configured.transcriptionLanguage,
-        chineseOutput: configured.chineseOutput,
-        currentModelId: configured.model.id,
-        microphone: configured.microphone,
-        postProcessing: configured.postProcessing,
-        postActivation: "stay",
-        onPreferredLanguagesChange: async (preferredLanguages) => {
-          if (languagesEqual(preferredLanguages, configured.preferredLanguages)) return;
-          const next = { ...configured, preferredLanguages };
-          await writeSettings(next);
-          Object.assign(configured, next);
-          ctx.ui.notify("Preferred languages saved", "info");
-        },
-      });
-      if (updated) Object.assign(configured, updated);
+    if (action === "api-key") {
+      key = await resolveOpenAIApiKey(ctx.modelRegistry);
+      showApiKeyHelp(ctx, key);
       continue;
     }
 
     if (action === "transcription-language") {
-      const transcriptionLanguage = await chooseTranscriptionLanguage(ctx, configured);
+      const transcriptionLanguage = await chooseTranscriptionLanguage(
+        ctx,
+        configured.transcriptionLanguage,
+      );
       if (
         !transcriptionLanguage ||
         transcriptionLanguage === configured.transcriptionLanguage
       ) {
         continue;
       }
-      const model = getCatalogModel(configured.model.id)!;
-      const summary = transcriptionLanguageSummary(transcriptionLanguage, model);
       await saveUpdatedSettings(
         ctx,
         configured,
         { ...configured, transcriptionLanguage },
-        `Transcription language saved as ${summary}`,
+        `Transcription language saved as ${transcriptionLanguageSummary(transcriptionLanguage)}`,
       );
       continue;
     }
 
-    if (action === "chinese-output") {
-      const chineseOutput = await chooseChineseOutput(ctx, configured.chineseOutput);
-      if (!chineseOutput || chineseOutput === configured.chineseOutput) continue;
-      const summary = chineseOutputSummary(chineseOutput);
+    if (action === "dictionary") {
+      const dictionary = await editDictionary(ctx, configured);
+      if (!dictionary) continue;
       await saveUpdatedSettings(
         ctx,
         configured,
-        { ...configured, chineseOutput },
-        `Chinese output saved as ${summary}`,
+        { ...configured, dictionary },
+        dictionary.length ? `Dictionary saved (${dictionarySummary(dictionary)})` : "Dictionary cleared",
+      );
+      continue;
+    }
+
+    if (action === "filler-words") {
+      const removeFillerWords = !configured.removeFillerWords;
+      await saveUpdatedSettings(
+        ctx,
+        configured,
+        { ...configured, removeFillerWords },
+        `Filler word removal ${removeFillerWords ? "enabled" : "disabled"}`,
       );
       continue;
     }

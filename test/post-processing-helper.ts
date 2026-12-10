@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
-import { Deferred } from "../src/deferred.js";
+import { Deferred } from "./deferred.js";
 import { keybindings, testTheme, testTui } from "./ui-helpers.js";
 
 type MenuModel = Pick<
@@ -30,7 +30,11 @@ export function scriptedSettingsContext(
   const ctx = {
     mode: "tui",
     get model() { return assert.fail("Correction configuration must not use the active session model"); },
-    modelRegistry: { getAvailable: () => models },
+    modelRegistry: {
+      getAvailable: () => models,
+      getApiKeyForProvider: async () => undefined,
+      isUsingOAuth: () => false,
+    },
     ui: {
       custom: async (factory: Parameters<ExtensionContext["ui"]["custom"]>[0]) => {
         const result = new Deferred<unknown>();

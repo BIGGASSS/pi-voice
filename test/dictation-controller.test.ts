@@ -1,13 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DictationController, type DictationControllerOptions, type DictationState } from "../src/dictation-controller.js";
-import { Deferred } from "../src/deferred.js";
-import { settingsForModel } from "../src/settings.js";
-import { TranscriptionService } from "../src/transcription-service.js";
-import { FakeCapture, fakeDictationService } from "./dictation-helper.js";
+import { defaultSettings } from "../src/settings.js";
+import { Deferred } from "./deferred.js";
+import { FakeCapture, fakeTranscriber } from "./dictation-helper.js";
 import { nextTurn } from "./helpers.js";
 
-const settings = settingsForModel("parakeet-unified-en-0.6b", "/tmp/test-model");
+const settings = defaultSettings({ transcriptionLanguage: "en" });
 
 const correctionSettings = {
   ...settings,
@@ -20,41 +19,43 @@ const correctionSettings = {
 };
 
 function harness(postProcess?: DictationControllerOptions["postProcess"]) {
-  const service = fakeDictationService();
+  const transcriber = fakeTranscriber();
   const captures: FakeCapture[] = [];
   const states: DictationState[] = [];
+  const frames: Int16Array[] = [];
   let now = 0;
-  const controller = new DictationController(service, {
+  const controller = new DictationController({
     createCapture: () => { const capture = new FakeCapture(); captures.push(capture); return capture; },
+    transcribe: transcriber.transcribe,
     now: () => now,
     onChange: (state) => states.push(state),
+    onFrame: (frame) => frames.push(frame),
     postProcess,
   });
-  return { controller, service, captures, states, time: (value: number) => { now = value; } };
+  return { controller, transcriber, captures, states, frames, time: (value: number) => { now = value; } };
 }
 
-test("prewarming, streaming chunks, final tail and timing have one lifecycle", async () => {
+test("capture, upload, and timing share one lifecycle", async () => {
   const h = harness();
-  h.controller.prepare(settings);
-  const reservation = h.service.reservations[0]!;
-  assert.equal(h.captures.length, 0);
-  reservation.prepared.resolve();
-  await nextTurn();
-  assert.equal(h.controller.modelState, "ready");
   await h.controller.start(settings);
-  assert.equal(h.service.reservations.length, 1);
+  assert.equal(h.controller.state.phase, "listening");
   const capture = h.captures[0]!;
   capture.onFrame!(new Int16Array(8000).fill(100));
   capture.onFrame!(new Int16Array(512).fill(200));
-  assert.equal(reservation.chunks.length, 1);
+  assert.deepEqual(h.frames.map((frame) => frame.length), [8000, 512]);
+  assert.equal(h.transcriber.calls.length, 0); // Nothing is uploaded while recording.
   h.time(60000); // Wall-clock recording time must not be reported as PCM duration.
   const submission = h.controller.stop();
   assert.equal(h.controller.stop(), submission);
+  assert.equal(h.controller.state.phase, "transcribing");
   await nextTurn();
-  assert.deepEqual(reservation.chunks.map((chunk) => chunk.length), [8000, 512]);
-  assert.equal(reservation.pcm, capture.pcm);
+  assert.equal(h.transcriber.calls.length, 1);
+  const call = h.transcriber.calls[0]!;
+  assert.equal(call.pcm, capture.pcm);
+  assert.equal(call.settings, settings);
+  assert.equal(call.signal.aborted, false);
   h.time(61500);
-  reservation.result.resolve("hello");
+  call.result.resolve("hello");
   assert.deepEqual(await submission, { text: "hello", speechSeconds: 1, transcribeSeconds: 1.5 });
   assert.equal(capture.stops, 1);
   assert.equal(h.controller.state.phase, "result");
@@ -65,11 +66,11 @@ test("duplicate starts cannot open two microphones", async () => {
   const h = harness();
   await Promise.all([h.controller.start(settings), h.controller.start(settings)]);
   assert.equal(h.captures.length, 1);
-  assert.equal(h.service.reservations.length, 1);
+  assert.equal(h.captures[0]!.starts, 1);
   await h.controller.dispose();
 });
 
-test("capture cancellation discards the tail and waits for native teardown", async () => {
+test("capture cancellation discards late frames and waits for native teardown", async () => {
   const h = harness();
   await h.controller.start(settings);
   const capture = h.captures[0]!;
@@ -81,17 +82,17 @@ test("capture cancellation discards the tail and waits for native teardown", asy
   await h.controller.start(settings);
   assert.equal(h.captures.length, 1);
   oldCallback(new Int16Array(8000));
-  assert.equal(h.service.reservations[0]!.chunks.length, 0);
+  assert.deepEqual(h.frames.map((frame) => frame.length), [512]);
   capture.stopGate.resolve({ pcm: capture.pcm });
   await cancelling;
   assert.equal(h.controller.state.phase, "idle");
   await h.controller.start(settings);
   assert.equal(h.captures.length, 2);
-  assert.equal(h.service.reservations[0]!.submissions, 0);
+  assert.equal(h.transcriber.calls.length, 0);
   await h.controller.dispose();
 });
 
-test("cancelling while stop is pending never submits the discarded recording", async () => {
+test("cancelling while stop is pending never uploads the discarded recording", async () => {
   const h = harness();
   await h.controller.start(settings);
   h.captures[0]!.stopGate = new Deferred();
@@ -100,7 +101,7 @@ test("cancelling while stop is pending never submits the discarded recording", a
   h.captures[0]!.stopGate.resolve({ pcm: new Float32Array(16000) });
   assert.equal(await submission, undefined);
   await cancelling;
-  assert.equal(h.service.reservations[0]!.submissions, 0);
+  assert.equal(h.transcriber.calls.length, 0);
   assert.equal(h.captures[0]!.stops, 1);
   await h.controller.dispose();
 });
@@ -110,45 +111,50 @@ test("a cancelled transcription cannot publish a late successful result", async 
   await h.controller.start(settings);
   const submission = h.controller.stop();
   await nextTurn();
-  const reservation = h.service.reservations[0]!;
+  const call = h.transcriber.calls[0]!;
   const cancelling = h.controller.cancel();
-  assert.equal(reservation.signal?.aborted, true);
-  reservation.result.resolve("late text");
+  assert.equal(call.signal.aborted, true);
+  call.result.resolve("late text");
   assert.equal(await submission, undefined);
   await cancelling;
   assert.equal(h.states.some((state) => state.phase === "result"), false);
   await h.controller.dispose();
 });
 
-test("model preparation failure is retryable and stale readiness is ignored", async () => {
+test("a failed upload is reported and the next take can retry", async () => {
   const h = harness();
-  h.controller.prepare(settings);
-  h.service.reservations[0]!.prepared.reject(new Error("load failed"));
-  await nextTurn();
-  assert.equal(h.controller.state.phase, "error");
   await h.controller.start(settings);
-  assert.equal(h.service.reservations[0]!.cancelled, 1);
-  assert.equal(h.service.reservations.length, 2);
-  assert.equal(h.controller.state.phase, "listening");
-  await h.controller.cancel();
-  const paints = h.states.length;
-  h.service.reservations[1]!.prepared.resolve();
+  const submission = h.controller.stop();
   await nextTurn();
-  assert.equal(h.states.length, paints);
+  const cause = new Error("upload failed");
+  h.transcriber.calls[0]!.result.reject(cause);
+  assert.equal(await submission, undefined);
+  assert.deepEqual(h.controller.state, { phase: "error", stage: "transcription", cause });
+  await h.controller.start(settings);
+  assert.equal(h.controller.state.phase, "listening");
+  assert.equal(h.captures.length, 2);
+  const retry = h.controller.stop();
+  await nextTurn();
+  h.transcriber.calls[1]!.result.resolve("second try");
+  assert.equal((await retry)?.text, "second try");
   await h.controller.dispose();
 });
 
 for (const failure of ["start", "stop"] as const) {
-  test(`microphone ${failure} failure releases the reservation and allows retry`, async () => {
-    const service = fakeDictationService();
+  test(`microphone ${failure} failure is a capture error and allows retry`, async () => {
+    const transcriber = fakeTranscriber();
     const capture = new FakeCapture();
     if (failure === "start") capture.startError = new Error("permission denied");
     else capture.stopError = new Error("device disconnected");
-    const controller = new DictationController(service, { createCapture: () => capture });
+    const controller = new DictationController({
+      createCapture: () => capture,
+      transcribe: transcriber.transcribe,
+    });
     await controller.start(settings);
     if (failure === "stop") await controller.stop();
     assert.equal(controller.state.phase, "error");
-    assert.equal(service.reservations[0]!.cancelled, 1);
+    assert.equal((controller.state as { stage?: string }).stage, "capture");
+    assert.equal(transcriber.calls.length, 0);
     capture.startError = capture.stopError = undefined;
     await controller.start(settings);
     assert.equal(controller.state.phase, "listening");
@@ -156,20 +162,20 @@ for (const failure of ["start", "stop"] as const) {
   });
 }
 
-test("disposal is idempotent and silences pending preparation and capture callbacks", async () => {
+test("disposal is idempotent and silences capture callbacks", async () => {
   const h = harness();
   await h.controller.start(settings);
   const frame = h.captures[0]!.onFrame!;
   await Promise.all([h.controller.dispose(), h.controller.dispose()]);
   const before = h.states.length;
-  h.service.reservations[0]!.prepared.resolve();
   frame(new Int16Array(8000));
   await h.controller.start(settings);
   await nextTurn();
   assert.equal(h.controller.state.phase, "disposed");
   assert.equal(h.states.length, before);
+  assert.equal(h.captures.length, 1);
   assert.equal(h.captures[0]!.stops, 1);
-  assert.equal(h.service.reservations[0]!.chunks.length, 0);
+  assert.equal(h.frames.length, 0);
 });
 
 test("disposal before microphone startup never opens a device", async () => {
@@ -180,44 +186,25 @@ test("disposal before microphone startup never opens a device", async () => {
   assert.equal(h.captures.length, 0);
 });
 
-test("controller disposal resets streams and leaves the injected service usable", async () => {
-  let resets = 0;
-  const service = new TranscriptionService(() => ({
-    async prepare() {},
-    async startStream() {
-      return { async feed() {}, async finalize() { return "streamed"; }, reset() { resets++; } };
-    },
-    async transcribe() { return "file text"; },
-    async dispose() {},
-  }));
-  const controller = new DictationController(service, { createCapture: () => new FakeCapture() });
-  controller.prepare(settings);
-  await nextTurn();
-  await controller.start(settings);
-  await controller.dispose();
-  assert.ok(resets > 0);
-  assert.equal(await service.transcribeFile(settings, Float32Array.of(1)), "file text");
-  await service.shutdown();
-});
-
-test("display failures do not interrupt feeding, submission, or cleanup", async () => {
-  const service = fakeDictationService();
+test("display failures do not interrupt recording, upload, or cleanup", async () => {
+  const transcriber = fakeTranscriber();
   const capture = new FakeCapture();
-  const controller = new DictationController(service, {
+  const controller = new DictationController({
     createCapture: () => capture,
+    transcribe: transcriber.transcribe,
     onChange: () => { throw new Error("render failed"); },
     onFrame: () => { throw new Error("meter failed"); },
   });
   await controller.start(settings);
   capture.onFrame!(new Int16Array(8000));
-  assert.equal(service.reservations[0]!.chunks.length, 1);
   const submission = controller.stop();
-  service.reservations[0]!.result.resolve("still works");
+  await nextTurn();
+  transcriber.calls[0]!.result.resolve("still works");
   assert.equal((await submission)?.text, "still works");
   await controller.dispose();
 });
 
-test("correction delays the result but not the reported ASR timing or PCM duration", async (t) => {
+test("correction delays the result but not the reported transcription timing or PCM duration", async (t) => {
   const correction = new Deferred<string>();
   const calls: Parameters<NonNullable<DictationControllerOptions["postProcess"]>>[] = [];
   const h = harness((...args) => { calls.push(args); return correction.promise; });
@@ -231,9 +218,9 @@ test("correction delays the result but not the reported ASR timing or PCM durati
   assert.equal(h.controller.state.phase, "transcribing");
   assert.equal(calls.length, 0);
   h.time(61_500);
-  const reservation = h.service.reservations[0]!;
-  const originalText = "  raw asr transcript\n第二行  ";
-  reservation.result.resolve(originalText);
+  const call = h.transcriber.calls[0]!;
+  const originalText = "  raw transcript\nsecond line  ";
+  call.result.resolve(originalText);
   await nextTurn();
   assert.equal(h.controller.state.phase, "post-processing");
   assert.equal(settled, false);
@@ -241,18 +228,16 @@ test("correction delays the result but not the reported ASR timing or PCM durati
   assert.equal(calls.length, 1);
   assert.equal(calls[0]![0], originalText);
   assert.equal(calls[0]![1], correctionSettings);
-  assert.equal(calls[0]![2], reservation.signal);
+  assert.equal(calls[0]![2], call.signal);
   assert.equal(calls[0]![2].aborted, false);
   assert.equal(h.controller.stop(), submission);
   assert.equal(h.captures[0]!.stops, 1);
 
-  // Neither start nor prepare may steal the reservation during correction.
-  h.controller.prepare(settings);
+  // A new start may not interrupt correction or open another microphone.
   await Promise.all([h.controller.start(settings), h.controller.start(correctionSettings)]);
   assert.equal(h.controller.state.phase, "post-processing");
-  assert.equal(h.service.reservations.length, 1);
+  assert.equal(h.transcriber.calls.length, 1);
   assert.equal(h.captures.length, 1);
-  assert.equal(reservation.submissions, 1);
   assert.equal(calls.length, 1);
   h.time(90_000);
   correction.resolve("Corrected transcript.");
@@ -278,7 +263,8 @@ for (const action of ["cancel", "dispose"] as const) {
       t.after(async () => { correction.resolve("cleanup"); await h.controller.dispose(); });
       await h.controller.start(correctionSettings);
       const submission = h.controller.stop();
-      h.service.reservations[0]!.result.resolve("uncorrected take");
+      await nextTurn();
+      h.transcriber.calls[0]!.result.resolve("uncorrected take");
       await nextTurn();
       assert.equal(h.controller.state.phase, "post-processing");
       assert.ok(signal);
@@ -296,12 +282,13 @@ for (const action of ["cancel", "dispose"] as const) {
       if (action === "dispose") {
         assert.equal(h.states.length, statesAfterAbort);
         await h.controller.start(correctionSettings);
-        h.controller.prepare(correctionSettings);
-        assert.equal(h.service.reservations.length, 1);
+        assert.equal(h.captures.length, 1);
+        assert.equal(h.transcriber.calls.length, 1);
       } else {
         await h.controller.start(settings);
         const retry = h.controller.stop();
-        h.service.reservations[1]!.result.resolve("new take");
+        await nextTurn();
+        h.transcriber.calls[1]!.result.resolve("new take");
         assert.equal((await retry)?.text, "new take");
       }
     });
@@ -314,7 +301,8 @@ test("an abort-aware correction lets cancellation finish without publishing an e
   }));
   await h.controller.start(correctionSettings);
   const submission = h.controller.stop();
-  h.service.reservations[0]!.result.resolve("discard this raw transcript");
+  await nextTurn();
+  h.transcriber.calls[0]!.result.resolve("discard this raw transcript");
   await nextTurn();
   assert.equal(h.controller.state.phase, "post-processing");
   await h.controller.cancel();
@@ -334,7 +322,8 @@ for (const [label, takeSettings, text] of [
     const h = harness(async () => { calls++; return "Should not be called"; });
     await h.controller.start(takeSettings);
     const submission = h.controller.stop();
-    h.service.reservations[0]!.result.resolve(text);
+    await nextTurn();
+    h.transcriber.calls[0]!.result.resolve(text);
     const result = await submission;
     assert.equal(result?.text, text);
     assert.equal(result?.originalText, undefined);
@@ -344,11 +333,12 @@ for (const [label, takeSettings, text] of [
   });
 }
 
-test("enabled correction without an injected processor still returns the ASR transcript", async () => {
+test("enabled correction without an injected processor still returns the raw transcript", async () => {
   const h = harness();
   await h.controller.start(correctionSettings);
   const submission = h.controller.stop();
-  h.service.reservations[0]!.result.resolve("original transcript");
+  await nextTurn();
+  h.transcriber.calls[0]!.result.resolve("original transcript");
   assert.equal((await submission)?.text, "original transcript");
   assert.equal(h.states.some((state) => state.phase === "post-processing"), false);
   await h.controller.dispose();
@@ -358,21 +348,23 @@ test("unchanged or fallback corrections still retain the original for comparison
   const h = harness(async (text) => text);
   await h.controller.start(correctionSettings);
   const submission = h.controller.stop();
-  const originalText = "  original ASR text\nwith whitespace  ";
-  h.service.reservations[0]!.result.resolve(originalText);
+  const originalText = "  original transcription text\nwith whitespace  ";
+  await nextTurn();
+  h.transcriber.calls[0]!.result.resolve(originalText);
   const result = await submission;
   assert.equal(result?.text, originalText);
   assert.equal(result?.originalText, originalText);
   await h.controller.dispose();
 });
 
-test("failed ASR never enters correction", async () => {
+test("failed transcription never enters correction", async () => {
   let calls = 0;
   const h = harness(async () => { calls++; return "unused"; });
   await h.controller.start(correctionSettings);
   const submission = h.controller.stop();
-  const cause = new Error("ASR failed");
-  h.service.reservations[0]!.result.reject(cause);
+  const cause = new Error("transcription failed");
+  await nextTurn();
+  h.transcriber.calls[0]!.result.reject(cause);
   assert.equal(await submission, undefined);
   assert.equal(calls, 0);
   assert.deepEqual(h.controller.state, { phase: "error", stage: "transcription", cause });

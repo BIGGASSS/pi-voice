@@ -24,11 +24,11 @@ const timing = { speechSeconds: 10, transcribeSeconds: 1 };
 
 test("only final text is pasted; the full unmodified original is shown separately", () => {
   const h = harness();
-  const originalText = "  original ASR result\n第二行\n" + "Long transcript. ".repeat(1000);
+  const originalText = "  original transcription result\n第二行\n" + "Long transcript. ".repeat(1000);
   const text = "Corrected transcript.";
   showDictationResult(h.ctx, { text, originalText, ...timing });
   assert.deepEqual(h.pasted, [text]);
-  assert.deepEqual(h.notifications, [{ message: `Original ASR transcript:\n${originalText}`, type: "info" }]);
+  assert.deepEqual(h.notifications, [{ message: `Original transcript:\n${originalText}`, type: "info" }]);
   assert.match(h.widgets[0]!.join("\n"), /Transcribed 10\.0s of audio in 1\.0s/);
   // Clearing the timed status widget does not clear the comparison notification.
   clearTranscribeWidget(h.ctx);
@@ -40,13 +40,13 @@ test("unchanged or fallback output still shows the original", () => {
   const h = harness();
   showDictationResult(h.ctx, { text: "Same text", originalText: "Same text", ...timing });
   assert.deepEqual(h.pasted, ["Same text"]);
-  assert.deepEqual(h.notifications, [{ message: "Original ASR transcript:\nSame text", type: "info" }]);
+  assert.deepEqual(h.notifications, [{ message: "Original transcript:\nSame text", type: "info" }]);
 });
 
 test("without post-processing there is no redundant original transcript notice", () => {
   const h = harness();
-  showDictationResult(h.ctx, { text: "Local ASR result", ...timing });
-  assert.deepEqual(h.pasted, ["Local ASR result"]);
+  showDictationResult(h.ctx, { text: "Transcribed result", ...timing });
+  assert.deepEqual(h.pasted, ["Transcribed result"]);
   assert.deepEqual(h.notifications, []);
   assert.equal(h.widgets.length, 1);
 });

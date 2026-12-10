@@ -1,22 +1,38 @@
-/** A base code, without changing the identity or the model's exact code. */
+/**
+ * Explicit language hints OpenAI's transcription API accepts. Speech in other
+ * languages still transcribes with automatic detection.
+ */
+export const OPENAI_TRANSCRIPTION_LANGUAGES: readonly string[] =
+  "ar bg ca cs da de el en es fa fi fr hi hr hu id it ja ko mk ms nl pl pt ro ru sk sv th tr uk ur vi zh".split(
+    " ",
+  );
+
+/** "auto" lets OpenAI detect the language; otherwise an ISO 639-1 code. */
+export type TranscriptionLanguage = string;
+
+/** A base code, without a region or script. */
 export function canonicalLanguage(language: string): string {
-  return language.trim().toLowerCase().split("-", 1)[0] ?? "";
+  return language.trim().toLowerCase().split(/[-_]/, 1)[0] ?? "";
 }
 
-// Model cards and benchmarks use different ISO codes for these languages.
-// This identity is for matching, never a code to send directly to a backend.
-const LANGUAGE_ALIASES: Readonly<Record<string, string>> = { tl: "fil", no: "nb" };
-
-export function languageIdentity(language: string): string {
-  const base = canonicalLanguage(language);
-  return LANGUAGE_ALIASES[base] ?? base;
+/** A supported hint for a stored or requested language; anything else detects automatically. */
+export function normalizeTranscriptionLanguage(value: unknown): TranscriptionLanguage {
+  if (typeof value !== "string") return "auto";
+  const code = canonicalLanguage(value);
+  return OPENAI_TRANSCRIPTION_LANGUAGES.includes(code) ? code : "auto";
 }
 
-/** Return a model's exact code, preserving an explicitly chosen regional variant. */
-export function resolveModelLanguage(
-  model: { readonly languages: readonly string[] },
-  language: string,
-): string | undefined {
-  const exact = model.languages.find((code) => code.toLowerCase() === language.trim().toLowerCase());
-  return exact ?? model.languages.find((code) => languageIdentity(code) === languageIdentity(language));
+let displayNames: Intl.DisplayNames | undefined;
+
+export function displayLanguage(code: string): string {
+  try {
+    displayNames ??= new Intl.DisplayNames(["en"], { type: "language" });
+    return displayNames.of(code) ?? code;
+  } catch {
+    return code;
+  }
+}
+
+export function transcriptionLanguageSummary(language: TranscriptionLanguage): string {
+  return language === "auto" ? "Detect automatically" : displayLanguage(language);
 }

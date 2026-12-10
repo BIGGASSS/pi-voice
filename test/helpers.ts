@@ -1,4 +1,4 @@
-import { Deferred } from "../src/deferred.js";
+import { Deferred } from "./deferred.js";
 
 export function deferred(): Deferred {
   return new Deferred();
