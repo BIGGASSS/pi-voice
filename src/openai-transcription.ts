@@ -21,7 +21,7 @@ export type OpenAITranscriptionErrorReason =
   | "too-long"
   | "unavailable";
 
-const KEY_HELP = "Run /login and add an OpenAI API key, or set OPENAI_API_KEY.";
+const KEY_HELP = "Run /login to add an OpenAI API key, or restart Pi with OPENAI_API_KEY set.";
 
 function reasonMessage(reason: OpenAITranscriptionErrorReason, detail?: string): string {
   switch (reason) {

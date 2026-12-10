@@ -16,7 +16,8 @@
     "src",
     "index.ts",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD_PARTY_NOTICES"
   ],
   "publishConfig": {
     "access": "public"

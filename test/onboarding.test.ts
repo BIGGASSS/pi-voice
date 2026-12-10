@@ -67,7 +67,7 @@ function isolatedEnvironment(t: TestContext): string {
 
 const text = (pane: Component) => pane.render(100).join("\n").replace(/\s+/g, " ");
 
-function consent(choice: "continue" | "recheck" | "exit", check?: (rendered: string) => void): Step {
+function consent(choice: "continue" | "exit", check?: (rendered: string) => void): Step {
   return (pane, done) => {
     assert.ok(pane instanceof SingleSelectPicker);
     const rendered = text(pane);
@@ -123,20 +123,16 @@ test("consent, language, and Try it save the chosen language and shortcut", asyn
   assert.deepEqual(script.notifications, []);
 });
 
-test("without a key, consent explains the problem and can check again", async (t) => {
+test("without a key, consent explains the problem and setup can still finish", async (t) => {
   isolatedEnvironment(t);
-  const registry: Registry = {};
   const script = scriptedContext([
-    consent("recheck", (rendered) => {
-      assert.match(rendered, /✗ No OpenAI API key is configured/);
-      assert.match(rendered, /Check the API key again/);
-      registry.key = "sk-added-later";
-    }),
     consent("continue", (rendered) => {
-      assert.match(rendered, /✓ Using Pi's OpenAI credential/);
+      assert.match(rendered, /✗ No OpenAI API key is configured/);
+      // Pi's credentials are a per-process snapshot, so there is nothing to re-check.
+      assert.doesNotMatch(rendered, /Check the API key again/);
     }),
     language(undefined),
-  ], registry);
+  ], {});
   assert.equal(await runOnboarding(script.ctx), undefined);
   script.assertFinished();
   // Nothing is saved before a language is chosen.
@@ -229,4 +225,15 @@ test("onboarding requires the interactive TUI", async () => {
     message: "Pi Voice configuration requires the interactive TUI",
     type: "error",
   }]);
+});
+
+test("without a key, Try it is skipped before recording and setup still saves", async (t) => {
+  isolatedEnvironment(t);
+  const script = scriptedContext([consent("continue"), language("fr")], {});
+  const configured = await runOnboarding(script.ctx);
+  script.assertFinished();
+  assert.equal(configured?.transcriptionLanguage, "fr");
+  assert.deepEqual((await readSettings()).settings, configured);
+  assert.equal(script.notifications.length, 1);
+  assert.match(script.notifications[0]!.message, /No OpenAI API key is configured/);
 });

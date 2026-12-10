@@ -32,14 +32,34 @@ export function removeFillerWords(text: string, language?: string): string {
     ...(baseLanguage ? (LANGUAGE_FILLER_WORDS[baseLanguage] ?? []) : []),
   ];
   const pattern = new RegExp(
-    `(?<![\\p{L}\\p{N}_])(?:${words.map(escapeRegex).join("|")})(?![\\p{L}\\p{N}_]),?`,
+    `(?<![\\p{L}\\p{N}_])(?:${words.map(escapeRegex).join("|")})(?![\\p{L}\\p{N}_])([,.!?]?)`,
     "giu",
   );
+  let lastEnd = -1;
+  let lastStandalone = false;
+  let lastKept = "";
   return text
-    .replace(pattern, "")
+    .replace(pattern, (match, punctuation: string, offset: number, source: string) => {
+      // A filler that is its own sentence takes its punctuation with it;
+      // mid-sentence it keeps punctuation that ends the retained speech.
+      // Consecutive fillers count as one run.
+      const gap = source.slice(lastEnd, offset);
+      const standalone = lastEnd >= 0 && /^[^\S\r\n]*$/.test(gap)
+        ? lastStandalone || lastKept !== ""
+        : (() => {
+            const before = source.slice(0, offset).replace(/[^\S\r\n]+$/, "");
+            return before === "" || /[.!?\r\n]$/.test(before);
+          })();
+      const kept = standalone || punctuation === "," ? "" : punctuation;
+      lastEnd = offset + match.length;
+      lastStandalone = standalone;
+      lastKept = kept;
+      return kept;
+    })
     .replace(/[^\S\r\n]{2,}/g, " ")
     .replace(/[^\S\r\n]*([\r\n])[^\S\r\n]*/g, "$1")
-    // A removed word before sentence punctuation leaves a stray space.
+    // A removed word before sentence punctuation leaves a stray space or comma.
     .replace(/[^\S\r\n]+([.!?])/g, "$1")
+    .replace(/,([.!?])/g, "$1")
     .trim();
 }

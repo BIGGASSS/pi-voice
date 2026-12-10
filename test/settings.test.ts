@@ -32,7 +32,6 @@ function localSettings(overrides: Record<string, unknown> = {}) {
 test("defaults are OpenAI settings with automatic detection and filler-word removal", () => {
   assert.deepEqual(defaultSettings(), {
     version: 2,
-    provider: "openai",
     shortcut: DEFAULT_SHORTCUT,
     transcriptionLanguage: "auto",
     microphone: { type: "system-default" },
@@ -55,7 +54,6 @@ test("version 1 settings migrate, keeping shortcut, microphone, and correction",
   assert.equal(result.migratedFromLocal, true);
   assert.deepEqual(result.settings, {
     version: 2,
-    provider: "openai",
     shortcut: "ctrl+alt+g",
     transcriptionLanguage: "en",
     microphone: { type: "device", name: "Test microphone", occurrence: 1 },
@@ -79,14 +77,14 @@ test("version 1 languages OpenAI cannot hint fall back to automatic detection", 
   }
 });
 
-test("version 1 settings under the legacy filename migrate to the new file", async (t) => {
+test("version 1 settings under the legacy filename are not saved before cloud consent", async (t) => {
   const directory = isolatedSettings(t);
   await writeFile(join(directory, "pi-transcribe.json"), JSON.stringify(localSettings()));
   const result = await readSettings();
   assert.equal(result.migratedFromLocal, true);
   assert.equal(result.settings?.version, 2);
-  assert.deepEqual(JSON.parse(await readFile(join(directory, "pi-voice.json"), "utf8")), result.settings);
-  await assert.rejects(stat(join(directory, "pi-transcribe.json")), { code: "ENOENT" });
+  await assert.rejects(stat(join(directory, "pi-voice.json")), { code: "ENOENT" });
+  await stat(join(directory, "pi-transcribe.json"));
 });
 
 test("version 2 settings round-trip with dictionary and filler-word preferences", async (t) => {

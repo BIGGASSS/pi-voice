@@ -16,8 +16,6 @@ function requireTui(ctx: ExtensionContext): boolean {
   return false;
 }
 
-type ConsentChoice = "continue" | "recheck";
-
 function keyStatus(key: ApiKeyResolution): string {
   if (key.ok) {
     return key.source === "env"
@@ -27,44 +25,41 @@ function keyStatus(key: ApiKeyResolution): string {
   return `✗ ${key.error.message}`;
 }
 
-/** Step 1: say plainly that audio leaves the machine, and which key pays for it. */
-async function confirmCloudTranscription(ctx: ExtensionContext): Promise<boolean> {
-  while (true) {
-    const key = await resolveOpenAIApiKey(ctx.modelRegistry);
-    const choices: SingleSelectChoice<ConsentChoice>[] = [
+/**
+ * Say plainly that audio leaves the machine, and which key pays for it. Also
+ * asked of users upgrading from the local-model version, whose audio never left.
+ */
+export async function confirmCloudTranscription(
+  ctx: ExtensionContext,
+  title = "Pi Voice setup · 1 of 3 · Transcribe with OpenAI",
+): Promise<boolean> {
+  if (!requireTui(ctx)) return false;
+  const key = await resolveOpenAIApiKey(ctx.modelRegistry);
+  const choices: SingleSelectChoice<"continue">[] = [{
+    value: "continue",
+    label: "Continue",
+    description: key.ok
+      ? "Recordings will be sent to OpenAI"
+      : "Finish setup now and add a key before your first recording",
+  }];
+  const choice = await ctx.ui.custom<"continue" | undefined>((tui, theme, keybindings, done) =>
+    new SingleSelectPicker(
+      tui,
+      theme,
+      keybindings,
+      choices,
+      undefined,
       {
-        value: "continue",
-        label: "Continue",
-        description: key.ok
-          ? "Choose a transcription language, then try a recording"
-          : "Set up the rest now and add a key before your first recording",
+        title,
+        subtitle:
+          `Recordings are uploaded to OpenAI (${OPENAI_TRANSCRIPTION_MODEL}) when you stop recording, ` +
+          `and usage is billed to your OpenAI API account.\n${keyStatus(key)}`,
+        cancelLabel: "exit",
       },
-      ...(key.ok ? [] : [{
-        value: "recheck" as const,
-        label: "Check the API key again",
-        description: "After /login in another Pi session, or after changing auth.json",
-      }]),
-    ];
-    const choice = await ctx.ui.custom<ConsentChoice | undefined>((tui, theme, keybindings, done) =>
-      new SingleSelectPicker(
-        tui,
-        theme,
-        keybindings,
-        choices,
-        undefined,
-        {
-          title: "Pi Voice setup · 1 of 3 · Transcribe with OpenAI",
-          subtitle:
-            `Recordings are uploaded to OpenAI (${OPENAI_TRANSCRIPTION_MODEL}) when you stop recording, ` +
-            `and usage is billed to your OpenAI API account.\n${keyStatus(key)}`,
-          cancelLabel: "exit",
-        },
-        done,
-      ),
-    );
-    if (choice === "continue") return true;
-    if (choice !== "recheck") return false;
-  }
+      done,
+    ),
+  );
+  return choice === "continue";
 }
 
 async function chooseOnboardingShortcut(

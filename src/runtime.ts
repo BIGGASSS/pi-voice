@@ -4,6 +4,7 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { getKeybindings } from "@earendil-works/pi-tui";
+import { unlink } from "node:fs/promises";
 import { DictationController } from "./dictation-controller.js";
 import { VoiceKeys } from "./keybindings.js";
 import { createTranscriptPostProcessor } from "./post-processing.js";
@@ -60,7 +61,8 @@ export function createPiVoiceRuntime(
   let settingsLoaded = false;
   let settingsReadWarning: string | undefined;
   let settingsWarningShown = false;
-  let migrationNotice: string | undefined;
+  /** Settings from the local-model version need cloud consent before first use. */
+  let upgradingFromLocal = false;
   let audioModulePromise: Promise<typeof import("./audio.js")> | undefined;
   let visualizerModulePromise: Promise<typeof import("./visualizer.js")> | undefined;
 
@@ -84,6 +86,7 @@ export function createPiVoiceRuntime(
     settings = configured;
     settingsLoaded = true;
     settingsReadWarning = undefined;
+    upgradingFromLocal = false;
   }
 
   async function notifyReady(ctx: ExtensionContext, configured: TranscribeSettings): Promise<void> {
@@ -119,13 +122,7 @@ export function createPiVoiceRuntime(
     settingsLoaded = true;
     settings = result.settings;
     settingsReadWarning = result.warning;
-    if (result.migratedFromLocal && result.settings) {
-      migrationNotice =
-        "Pi Voice now transcribes with OpenAI: recordings are uploaded to OpenAI when you stop recording. Your shortcut, microphone, and correction settings were kept. Local models are no longer used.";
-      // Persist the upgrade so the notice is shown once.
-      const { writeSettings } = await import("./settings.js");
-      await writeSettings(result.settings).catch(() => undefined);
-    }
+    upgradingFromLocal = result.migratedFromLocal === true;
   }
 
   async function configureFirstRun(
@@ -145,9 +142,29 @@ export function createPiVoiceRuntime(
       settingsWarningShown = true;
       ctx.ui.notify(settingsReadWarning, "warning");
     }
-    if (migrationNotice) {
-      ctx.ui.notify(migrationNotice, "info");
-      migrationNotice = undefined;
+    if (settings && upgradingFromLocal) {
+      const { confirmCloudTranscription } = await import("./onboarding.js");
+      if (!await confirmCloudTranscription(ctx, "Pi Voice now transcribes with OpenAI")) {
+        return { completedFirstRun: false };
+      }
+      const { writeSettings } = await import("./settings.js");
+      const { legacySettingsPath } = await import("./settings-path.js");
+      try {
+        await writeSettings(settings);
+        // Retire the pre-rename file so it can't resurface if pi-voice.json is deleted.
+        await unlink(legacySettingsPath()).catch(() => undefined);
+      } catch (error) {
+        ctx.ui.notify(
+          `Could not save settings: ${error instanceof Error ? error.message : String(error)}`,
+          "error",
+        );
+        return { completedFirstRun: false };
+      }
+      upgradingFromLocal = false;
+      ctx.ui.notify(
+        "Your shortcut, microphone, and correction settings were kept. Local models are no longer used.",
+        "info",
+      );
     }
     if (settings) return { configured: settings, completedFirstRun: false };
 
@@ -345,7 +362,7 @@ export function createPiVoiceRuntime(
     // frame, and the meter replaces plain lines without a component swap.
     const { clearTranscribeWidget, showTranscribeStatus } = await loadVisualizer();
     await loadSettingsOnce();
-    if (settings) {
+    if (settings && !upgradingFromLocal) {
       showTranscribeStatus(ctx, "Starting microphone…");
     } else {
       // Setup panes replace only the editor, so a status line set here or by

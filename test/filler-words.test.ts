@@ -31,3 +31,13 @@ test("keeps sentence punctuation after a removed filler word", () => {
   assert.equal(removeFillerWords("Ship Pi Voice hmm.", "en"), "Ship Pi Voice.");
   assert.equal(removeFillerWords("Uh, ship it, um, today?", "en"), "ship it, today?");
 });
+
+test("a filler that is its own sentence takes its punctuation", () => {
+  assert.equal(removeFillerWords("Um. Hello.", "en"), "Hello.");
+  assert.equal(removeFillerWords("Uh.", "en"), "");
+  assert.equal(removeFillerWords("Done. Hmm? Next", "en"), "Done. Next");
+  assert.equal(removeFillerWords("Line one\nUh. Next", "en"), "Line one\nNext");
+  assert.equal(removeFillerWords("Done. Uh, um? Next.", "en"), "Done. Next.");
+  assert.equal(removeFillerWords("Ship it hmm, uh. Go", "en"), "Ship it. Go");
+  assert.equal(removeFillerWords("Ship it, uh, um. Go.", "en"), "Ship it. Go.");
+});

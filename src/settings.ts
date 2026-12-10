@@ -30,7 +30,6 @@ export const DEFAULT_MICROPHONE: MicrophoneSetting = { type: "system-default" };
 
 export type TranscribeSettings = {
   version: 2;
-  provider: "openai";
   shortcut: string;
   transcriptionLanguage: TranscriptionLanguage;
   microphone: MicrophoneSetting;
@@ -76,7 +75,6 @@ function validateSettings(value: unknown): TranscribeSettings | undefined {
   if (!shortcut || !microphone) return undefined;
   return {
     version: SETTINGS_VERSION,
-    provider: "openai",
     shortcut,
     transcriptionLanguage: normalizeTranscriptionLanguage(value.transcriptionLanguage),
     microphone,
@@ -120,7 +118,8 @@ export async function readSettings(): Promise<SettingsReadResult> {
 
   const legacyPath = legacySettingsPath();
   const legacy = await readSettingsFile(legacyPath);
-  if (!legacy.settings) return legacy;
+  // Local-model settings are saved only after the user agrees to cloud transcription.
+  if (!legacy.settings || legacy.migratedFromLocal) return legacy;
 
   try {
     await writeSettings(legacy.settings);
@@ -152,11 +151,10 @@ export async function writeSettings(settings: TranscribeSettings): Promise<void>
 }
 
 export function defaultSettings(
-  options: Partial<Omit<TranscribeSettings, "version" | "provider">> = {},
+  options: Partial<Omit<TranscribeSettings, "version">> = {},
 ): TranscribeSettings {
   return {
     version: SETTINGS_VERSION,
-    provider: "openai",
     shortcut: options.shortcut ?? DEFAULT_SHORTCUT,
     transcriptionLanguage: normalizeTranscriptionLanguage(options.transcriptionLanguage),
     microphone: { ...(options.microphone ?? DEFAULT_MICROPHONE) },
