@@ -32,7 +32,7 @@ function reasonMessage(reason: OpenAITranscriptionErrorReason, detail?: string):
     case "oauth-only":
       return `Pi is signed in to OpenAI with a ChatGPT subscription, which can't be used for transcription. ${KEY_HELP}`;
     case "custom-endpoint":
-      return "Pi's OpenAI provider uses a custom endpoint, so its key isn't sent to OpenAI. Restart Pi with OPENAI_API_KEY set to an OpenAI API key.";
+      return "Pi's OpenAI provider uses a custom or unconfirmed endpoint, so its key isn't sent to OpenAI. Restart Pi with OPENAI_API_KEY set to an OpenAI API key.";
     case "rejected-key":
       return "OpenAI rejected the API key. Check its permissions and billing.";
     case "rate-limit":

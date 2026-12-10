@@ -25,7 +25,7 @@ Pi Voice uses Pi's own OpenAI credential, so nothing is stored by the extension:
 1. an `openai` API key added with `/login` (or set in `auth.json`, including `!command` keys), then
 2. the `OPENAI_API_KEY` environment variable.
 
-A ChatGPT subscription sign-in can't call OpenAI's audio API. If Pi is signed in to OpenAI that way, Pi Voice uses `OPENAI_API_KEY` instead. The same applies when Pi's `openai` provider points at a custom endpoint, such as a gateway: its key is never sent to OpenAI. Transcription is billed to that OpenAI API account.
+A ChatGPT subscription sign-in can't call OpenAI's audio API. If Pi is signed in to OpenAI that way, Pi Voice uses `OPENAI_API_KEY` instead. The same applies when Pi's `openai` provider points at a custom endpoint, such as a gateway, or its endpoint can't be confirmed: that key is never sent to OpenAI. Transcription is billed to that OpenAI API account.
 
 **Privacy:** each recording is uploaded to OpenAI when you stop recording. Nothing is sent while you are still speaking or after you cancel with `Esc`.
 

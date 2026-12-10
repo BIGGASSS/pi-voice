@@ -34,7 +34,8 @@ export async function resolveOpenAIApiKey(
   try {
     oauth = registry.isUsingOAuth({ provider: "openai" } as Parameters<ModelRegistry["isUsingOAuth"]>[0]);
   } catch { /* Older Pi versions: treat the credential as an API key. */ }
-  // A key for an overridden `openai` endpoint (a proxy or gateway) must not be sent to OpenAI.
+  // A key for an overridden `openai` endpoint (a proxy or gateway), or one whose
+  // endpoint can't be confirmed, must not be sent to OpenAI.
   const customEndpoint = !oauth && usesCustomOpenAIEndpoint(registry);
   if (!oauth && !customEndpoint) {
     let key: string | undefined;
@@ -53,15 +54,15 @@ export async function resolveOpenAIApiKey(
   };
 }
 
+/** Fails closed: an endpoint Pi can't confirm counts as custom. */
 function usesCustomOpenAIEndpoint(registry: Partial<Pick<ModelRegistry, "getAll">>): boolean {
   let models: ReturnType<ModelRegistry["getAll"]>;
   try {
-    models = registry.getAll?.() ?? [];
+    models = (registry.getAll?.() ?? []).filter((model) => model.provider === "openai");
   } catch {
-    return false;
+    return true;
   }
-  return models.some((model) => {
-    if (model.provider !== "openai") return false;
+  return models.length === 0 || models.some((model) => {
     try {
       return new URL(model.baseUrl).host !== OPENAI_API_HOST;
     } catch {

@@ -17,6 +17,7 @@ function registry(key: string | undefined, oauth = false) {
       return key;
     },
     isUsingOAuth: () => oauth,
+    getAll: () => [{ provider: "openai", baseUrl: "https://api.openai.com/v1" }] as never,
   };
 }
 
@@ -62,6 +63,7 @@ test("no key anywhere is a missing key", async () => {
   const throwingOAuth = {
     getApiKeyForProvider: async () => undefined,
     isUsingOAuth: () => { throw new Error("older Pi"); },
+    getAll: () => [{ provider: "openai", baseUrl: "https://api.openai.com/v1" }] as never,
   };
   const older = await resolveOpenAIApiKey(throwingOAuth, {});
   assert.equal(!older.ok && older.error.reason, "missing-key");
@@ -134,4 +136,21 @@ test("a key for a custom openai endpoint is never sent to OpenAI", async () => {
   const missing = await resolveOpenAIApiKey(gateway as never, {});
   assert.equal(missing.ok, false);
   assert.equal(!missing.ok && missing.error.reason, "custom-endpoint");
+});
+
+test("an endpoint Pi can't confirm counts as custom", async () => {
+  const { getAll: _official, ...base } = registry("sk-pi");
+  const unconfirmed = [
+    base,
+    { ...base, getAll: () => { throw new Error("registry unavailable"); } },
+    { ...base, getAll: () => [] },
+  ];
+  for (const candidate of unconfirmed) {
+    assert.deepEqual(await resolveOpenAIApiKey(candidate as never, { OPENAI_API_KEY: "sk-env" }), {
+      ok: true, apiKey: "sk-env", source: "env",
+    });
+    const missing = await resolveOpenAIApiKey(candidate as never, {});
+    assert.equal(!missing.ok && missing.error.reason, "custom-endpoint");
+  }
+  assert.deepEqual(base.lookups, []);
 });

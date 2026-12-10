@@ -30,6 +30,7 @@ function scriptedContext(steps: Step[], registry: Registry = { key: "sk-test-key
         return registry.key;
       },
       isUsingOAuth: () => registry.oauth ?? false,
+      getAll: () => [{ provider: "openai", baseUrl: "https://api.openai.com/v1" }],
       getAvailable: () => [],
     },
     ui: {
