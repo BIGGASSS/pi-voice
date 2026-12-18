@@ -28,9 +28,12 @@ export type MicrophoneSetting =
 
 export const DEFAULT_MICROPHONE: MicrophoneSetting = { type: "system-default" };
 
+export type TranscriptionProvider = "openai" | "openai-codex";
+
 export type TranscribeSettings = {
   version: 2;
   shortcut: string;
+  transcriptionProvider: TranscriptionProvider;
   transcriptionLanguage: TranscriptionLanguage;
   microphone: MicrophoneSetting;
   dictionary: DictionaryEntry[];
@@ -73,9 +76,13 @@ function validateSettings(value: unknown): TranscribeSettings | undefined {
     typeof value.shortcut === "string" ? normalizeShortcut(value.shortcut) : undefined;
   const microphone = validateMicrophone(value.microphone);
   if (!shortcut || !microphone) return undefined;
+  // Existing settings used the API key. Never silently bill it for an unknown provider.
+  const provider = value.transcriptionProvider;
+  if (provider !== undefined && provider !== "openai" && provider !== "openai-codex") return undefined;
   return {
     version: SETTINGS_VERSION,
     shortcut,
+    transcriptionProvider: provider ?? "openai",
     transcriptionLanguage: normalizeTranscriptionLanguage(value.transcriptionLanguage),
     microphone,
     dictionary: normalizeDictionary(value.dictionary),
@@ -156,6 +163,7 @@ export function defaultSettings(
   return {
     version: SETTINGS_VERSION,
     shortcut: options.shortcut ?? DEFAULT_SHORTCUT,
+    transcriptionProvider: options.transcriptionProvider ?? "openai",
     transcriptionLanguage: normalizeTranscriptionLanguage(options.transcriptionLanguage),
     microphone: { ...(options.microphone ?? DEFAULT_MICROPHONE) },
     dictionary: normalizeDictionary(options.dictionary ?? []),

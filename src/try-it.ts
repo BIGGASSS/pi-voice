@@ -13,7 +13,7 @@ import { matchesShortcut, VoiceKeys } from "./keybindings.js";
 import { createTranscriptPostProcessor } from "./post-processing.js";
 import type { TranscribeSettings } from "./settings.js";
 import { displayShortcut } from "./shortcut-core.js";
-import { createContextTranscriber, resolveOpenAIApiKey, type Transcriber } from "./transcriber.js";
+import { createContextTranscriber, resolveTranscriptionAuth, type Transcriber } from "./transcriber.js";
 import { transcriptionLanguageSummary } from "./languages.js";
 import { TranscriptPreview } from "./transcript-preview.js";
 import { editorBorder, onboardingHeader, PANEL_PADDING, panelBorder, paneRowBudget } from "./ui-components.js";
@@ -282,9 +282,9 @@ export async function tryVoice(ctx: ExtensionContext, settings: TranscribeSettin
   // the Try It pane is on screen instead of blocking between panes.
   const microphonePermission = testMicrophonePermission();
   // As with the shortcut, fail before recording rather than after the user has spoken.
-  const key = await resolveOpenAIApiKey(ctx.modelRegistry);
-  if (!key.ok) {
-    ctx.ui.notify(key.error.message, "warning");
+  const auth = await resolveTranscriptionAuth(ctx.modelRegistry, settings.transcriptionProvider);
+  if (!auth.ok) {
+    ctx.ui.notify(auth.error.message, "warning");
     return { action: "skip" };
   }
   let pane: TryItPane | undefined;

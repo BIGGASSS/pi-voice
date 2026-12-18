@@ -6,6 +6,7 @@ import { CAPTURE_SAMPLE_RATE } from "./audio-constants.js";
  */
 export const OPENAI_API_HOST = "api.openai.com";
 export const OPENAI_TRANSCRIPTION_URL = `https://${OPENAI_API_HOST}/v1/audio/transcriptions`;
+export const CODEX_BASE_URL = "https://chatgpt.com/backend-api";
 export const OPENAI_TRANSCRIPTION_MODEL = "gpt-transcribe";
 /** OpenAI rejects uploads above 25 MB, about 13 minutes of 16-bit 16 kHz audio. */
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
@@ -15,6 +16,9 @@ export const TRANSCRIPTION_TIMEOUT_MS = 120_000;
 const WAV_HEADER_BYTES = 44;
 
 export type OpenAITranscriptionErrorReason =
+  | "missing-codex"
+  | "custom-codex-endpoint"
+  | "rejected-codex"
   | "missing-key"
   | "oauth-only"
   | "custom-endpoint"
@@ -27,10 +31,16 @@ const KEY_HELP = "Run /login to add an OpenAI API key, or restart Pi with OPENAI
 
 function reasonMessage(reason: OpenAITranscriptionErrorReason, detail?: string): string {
   switch (reason) {
+    case "missing-codex":
+      return "No usable OpenAI Codex sign-in. Run /login openai-codex in Pi to sign in with ChatGPT.";
+    case "custom-codex-endpoint":
+      return "Pi Voice requires the official OpenAI Codex endpoint. Check Pi's openai-codex provider.";
+    case "rejected-codex":
+      return "ChatGPT rejected the Codex sign-in. Run /login openai-codex in Pi and check your plan's access.";
     case "missing-key":
       return `No OpenAI API key is configured. ${KEY_HELP}`;
     case "oauth-only":
-      return `Pi is signed in to OpenAI with a ChatGPT subscription, which can't be used for transcription. ${KEY_HELP}`;
+      return `Pi is signed in to OpenAI with a ChatGPT subscription, which can't be used as an API key. Choose OpenAI Codex in /voice-settings or set OPENAI_API_KEY.`;
     case "custom-endpoint":
       return "Pi's OpenAI provider uses a custom or unconfirmed endpoint, so its key isn't sent to OpenAI. Restart Pi with OPENAI_API_KEY set to an OpenAI API key.";
     case "rejected-key":
@@ -99,19 +109,18 @@ export function isPlausibleApiKey(value: string | undefined): value is string {
 }
 
 export type OpenAITranscriptionRequest = {
-  apiKey: string;
   pcm: Float32Array;
-  /** "auto" or a supported language code. */
-  language: string;
-  keywords?: readonly string[];
   signal?: AbortSignal;
   fetch?: typeof fetch;
   timeoutMs?: number;
-};
+} & (
+  | { apiKey: string; language: string; keywords?: readonly string[] }
+  | { codex: { token: string; accountId: string } }
+);
 
-function errorReason(status: number): OpenAITranscriptionErrorReason {
+function errorReason(status: number, codex: boolean): OpenAITranscriptionErrorReason {
   if (status === 429) return "rate-limit";
-  if (status === 401 || status === 402 || status === 403) return "rejected-key";
+  if (status === 401 || status === 402 || status === 403) return codex ? "rejected-codex" : "rejected-key";
   if (status === 413) return "too-long";
   return "unavailable";
 }
@@ -132,25 +141,44 @@ async function errorDetail(response: Response): Promise<string> {
 export async function transcribeWithOpenAI(request: OpenAITranscriptionRequest): Promise<string> {
   const { signal } = request;
   signal?.throwIfAborted();
-  if (!isPlausibleApiKey(request.apiKey)) throw new OpenAITranscriptionError("missing-key");
+  if ("apiKey" in request && !isPlausibleApiKey(request.apiKey)) {
+    throw new OpenAITranscriptionError("missing-key");
+  }
   if (request.pcm.length < MIN_SPEECH_SAMPLES) return "";
   if (WAV_HEADER_BYTES + request.pcm.length * 2 > MAX_UPLOAD_BYTES) {
     throw new OpenAITranscriptionError("too-long");
   }
 
   const form = new FormData();
-  form.set("model", OPENAI_TRANSCRIPTION_MODEL);
-  if (request.language !== "auto") form.set("languages[]", request.language);
-  for (const keyword of request.keywords ?? []) form.append("keywords[]", keyword);
-  form.set("file", new Blob([encodeWav(request.pcm)], { type: "audio/wav" }), "dictation.wav");
+  const file = new Blob([encodeWav(request.pcm)], { type: "audio/wav" });
+  let url: string;
+  let headers: Record<string, string>;
+  if ("codex" in request) {
+    // openai/codex, codex-rs/backend-client/src/client.rs::transcribe_audio:
+    // ChatGPT accepts a single file part, not model, language or keyword fields.
+    url = `${CODEX_BASE_URL}/transcribe`;
+    headers = {
+      authorization: `Bearer ${request.codex.token}`,
+      "ChatGPT-Account-Id": request.codex.accountId,
+      "User-Agent": "pi-voice",
+    };
+    form.set("file", file, "audio.wav");
+  } else {
+    url = OPENAI_TRANSCRIPTION_URL;
+    headers = { authorization: `Bearer ${request.apiKey}` };
+    form.set("model", OPENAI_TRANSCRIPTION_MODEL);
+    if (request.language !== "auto") form.set("languages[]", request.language);
+    for (const keyword of request.keywords ?? []) form.append("keywords[]", keyword);
+    form.set("file", file, "dictation.wav");
+  }
 
   const timeout = AbortSignal.timeout(request.timeoutMs ?? TRANSCRIPTION_TIMEOUT_MS);
   const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let response: Response;
   try {
-    response = await (request.fetch ?? fetch)(OPENAI_TRANSCRIPTION_URL, {
+    response = await (request.fetch ?? fetch)(url, {
       method: "POST",
-      headers: { authorization: `Bearer ${request.apiKey}` },
+      headers,
       body: form,
       // Never follow a redirect with the key attached.
       redirect: "error",
@@ -163,9 +191,15 @@ export async function transcribeWithOpenAI(request: OpenAITranscriptionRequest):
   }
 
   if (!response.ok) {
-    const reason = errorReason(response.status);
-    const detail = reason === "unavailable" ? await errorDetail(response) : undefined;
-    if (reason !== "unavailable") await response.body?.cancel().catch(() => undefined);
+    const reason = errorReason(response.status, "codex" in request);
+    // As in Codex, don't surface backend error bodies that may contain speech.
+    let detail: string | undefined;
+    if (reason === "unavailable" && "apiKey" in request) {
+      detail = await errorDetail(response);
+    } else {
+      await response.body?.cancel().catch(() => undefined);
+      detail = `HTTP ${response.status}`;
+    }
     signal?.throwIfAborted();
     throw new OpenAITranscriptionError(reason, { detail, status: response.status });
   }
