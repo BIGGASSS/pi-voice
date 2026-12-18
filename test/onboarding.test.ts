@@ -16,22 +16,26 @@ import { keybindings, testTheme, testTui } from "./ui-helpers.js";
 initTheme("dark");
 
 type Step = (pane: Component, done: (value: unknown) => void) => void | Promise<void>;
-type Registry = { key?: string; oauth?: boolean };
+type Registry = { key?: string; oauthProvider?: string };
 
 const ESC = "\x1b";
 
 function scriptedContext(steps: Step[], registry: Registry = { key: "sk-test-key" }) {
   let index = 0;
+  const lookups: string[] = [];
   const notifications: { message: string; type: string }[] = [];
   const ctx = {
     mode: "tui",
     modelRegistry: {
       getApiKeyForProvider: async (provider: string) => {
-        assert.equal(provider, "openai");
+        lookups.push(provider);
         return registry.key;
       },
-      isUsingOAuth: () => registry.oauth ?? false,
-      getAll: () => [{ provider: "openai", baseUrl: "https://api.openai.com/v1" }],
+      isUsingOAuth: (model: { provider: string }) => model.provider === registry.oauthProvider,
+      getAll: () => [
+        { provider: "openai", baseUrl: "https://api.openai.com/v1" },
+        { provider: "openai-codex", baseUrl: "https://chatgpt.com/backend-api" },
+      ],
       getAvailable: () => [],
     },
     ui: {
@@ -53,7 +57,7 @@ function scriptedContext(steps: Step[], registry: Registry = { key: "sk-test-key
       notify: (message: string, type: string) => notifications.push({ message, type }),
     },
   } as unknown as ExtensionContext;
-  return { ctx, notifications, assertFinished: () => assert.equal(index, steps.length) };
+  return { ctx, notifications, lookups, assertFinished: () => assert.equal(index, steps.length) };
 }
 
 /** Onboarding must not depend on the developer's own OPENAI_API_KEY. */
@@ -69,7 +73,7 @@ function isolatedEnvironment(t: TestContext): string {
 
 const text = (pane: Component) => pane.render(100).join("\n").replace(/\s+/g, " ");
 
-function consent(choice: "continue" | "exit", check?: (rendered: string) => void): Step {
+function consent(choice: "continue" | "exit" | "codex"): Step {
   return (pane) => {
     assert.ok(pane instanceof SingleSelectPicker);
     const rendered = text(pane);
@@ -77,7 +81,11 @@ function consent(choice: "continue" | "exit", check?: (rendered: string) => void
     assert.match(rendered, /Recordings are uploaded to OpenAI/);
     assert.match(rendered, /OpenAI Codex \(ChatGPT\)/);
     assert.match(rendered, /billed to your OpenAI API account/);
-    check?.(rendered);
+    assert.match(rendered, /Use Pi's OpenAI API key or OPENAI_API_KEY/);
+    if (choice === "codex") {
+      pane.handleInput("\x1b[B");
+      assert.match(text(pane), /\/login openai-codex/);
+    }
     pane.handleInput(choice === "exit" ? ESC : "\r");
   };
 }
@@ -101,10 +109,7 @@ function tryIt(result: unknown, check?: (rendered: string) => void): Step {
 test("consent, language, and Try it save the chosen language and shortcut", async (t) => {
   const directory = isolatedEnvironment(t);
   const script = scriptedContext([
-    consent("continue", (rendered) => {
-      assert.match(rendered, /✓ Using Pi's OpenAI credential/);
-      assert.doesNotMatch(rendered, /Check the API key again/);
-    }),
+    consent("continue"),
     (pane) => {
       assert.ok(pane instanceof SingleSelectPicker);
       assert.match(text(pane), /2 of 3/);
@@ -119,62 +124,59 @@ test("consent, language, and Try it save the chosen language and shortcut", asyn
   ]);
   const configured = await runOnboarding(script.ctx, "ctrl+alt+z");
   script.assertFinished();
+  assert.deepEqual(script.lookups, ["openai"]);
   assert.deepEqual(configured, defaultSettings({ shortcut: "ctrl+alt+z", transcriptionLanguage: "de" }));
   assert.deepEqual((await readSettings()).settings, configured);
   assert.deepEqual(JSON.parse(await readFile(join(directory, "pi-voice.json"), "utf8")), configured);
   assert.deepEqual(script.notifications, []);
 });
 
-test("without a key, consent explains the problem and setup can still finish", async (t) => {
+test("cancelling provider or language selection never resolves credentials or saves settings", async (t) => {
   isolatedEnvironment(t);
-  const script = scriptedContext([
-    consent("continue", (rendered) => {
-      assert.match(rendered, /✗ No OpenAI API key is configured/);
-      // Pi's credentials are a per-process snapshot, so there is nothing to re-check.
-      assert.doesNotMatch(rendered, /Check the API key again/);
-    }),
-    language(undefined),
-  ], {});
-  assert.equal(await runOnboarding(script.ctx), undefined);
-  script.assertFinished();
-  // Nothing is saved before a language is chosen.
-  assert.equal((await readSettings()).settings, undefined);
+  for (const steps of [[consent("exit")], [consent("continue"), language(undefined)]]) {
+    const script = scriptedContext(steps);
+    assert.equal(await runOnboarding(script.ctx), undefined);
+    script.assertFinished();
+    assert.deepEqual(script.lookups, []);
+    assert.equal((await readSettings()).settings, undefined);
+  }
 });
 
-test("an openai ChatGPT sign-in is not an API key, and the environment key is named", async (t) => {
+test("API-key setup rejects an openai ChatGPT sign-in but can use the environment key", async (t) => {
   isolatedEnvironment(t);
-  const oauth = scriptedContext([
-    consent("exit", (rendered) => assert.match(rendered, /ChatGPT subscription, which can't be used/)),
-  ], { key: "oauth-token", oauth: true });
-  assert.equal(await runOnboarding(oauth.ctx), undefined);
+  const registry = { key: "oauth-token", oauthProvider: "openai" };
+  const oauth = scriptedContext([consent("continue"), language("en")], registry);
+  await runOnboarding(oauth.ctx);
   oauth.assertFinished();
+  assert.match(oauth.notifications[0]!.message, /ChatGPT subscription, which can't be used/);
 
   process.env.OPENAI_API_KEY = "sk-from-env";
-  const env = scriptedContext([
-    consent("exit", (rendered) => assert.match(rendered, /✓ Using the OPENAI_API_KEY environment variable/)),
-  ], {});
-  assert.equal(await runOnboarding(env.ctx), undefined);
+  const env = scriptedContext([consent("continue"), language("en"), tryIt({ action: "done" })], registry);
+  await runOnboarding(env.ctx);
   env.assertFinished();
-  assert.equal((await readSettings()).settings, undefined);
+  assert.deepEqual(env.notifications, []);
+});
+
+test("Codex setup reaches Try it without running Pi's openai key command", async (t) => {
+  isolatedEnvironment(t);
+  const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "test-account" } };
+  const token = `header.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
+  const script = scriptedContext([
+    consent("codex"), language("en"), tryIt({ action: "done" }),
+  ], { key: token, oauthProvider: "openai-codex" });
+  await runOnboarding(script.ctx);
+  script.assertFinished();
+  assert.deepEqual(script.lookups, ["openai-codex"]);
 });
 
 test("Codex setup saves the choice and skips Try it without Codex OAuth, even with an API key", async (t) => {
   isolatedEnvironment(t);
   const script = scriptedContext([
-    (pane) => {
-      assert.ok(pane instanceof SingleSelectPicker);
-      pane.handleInput("\x1b[B");
-      assert.match(text(pane), /\/login openai-codex/);
-      pane.handleInput("\r");
-    },
-    language("en", /only affects local filler-word removal/),
+    consent("codex"), language("en", /only affects local filler-word removal/),
   ]);
-  script.ctx.modelRegistry.getAll = () => [
-    { provider: "openai", baseUrl: "https://api.openai.com/v1" },
-    { provider: "openai-codex", baseUrl: "https://chatgpt.com/backend-api" },
-  ] as never;
   const settings = await runOnboarding(script.ctx);
   script.assertFinished();
+  assert.deepEqual(script.lookups, []);
   assert.equal(settings?.transcriptionProvider, "openai-codex");
   assert.deepEqual((await readSettings()).settings, settings);
   assert.match(script.notifications[0]!.message, /\/login openai-codex/);

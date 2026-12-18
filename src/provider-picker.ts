@@ -1,7 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { OPENAI_TRANSCRIPTION_MODEL } from "./openai-transcription.js";
 import type { TranscriptionProvider } from "./settings.js";
-import { resolveOpenAIApiKey } from "./transcriber.js";
 import { SingleSelectPicker, type SingleSelectChoice } from "./ui-components.js";
 
 export const PROVIDER_LABELS = {
@@ -18,18 +17,12 @@ export async function chooseTranscriptionProvider(
     ctx.ui.notify("Pi Voice configuration requires the interactive TUI", "error");
     return undefined;
   }
-  let keyHelp = "Use Pi's OpenAI API key or OPENAI_API_KEY.";
-  if (setupTitle && current !== "openai-codex") {
-    const key = await resolveOpenAIApiKey(ctx.modelRegistry);
-    keyHelp = !key.ok ? `✗ ${key.error.message}` : key.source === "env"
-      ? "✓ Using the OPENAI_API_KEY environment variable."
-      : "✓ Using Pi's OpenAI credential.";
-  }
+  // Resolving even an unused Pi key can run a configured !command.
   const choices: SingleSelectChoice<TranscriptionProvider>[] = [
     {
       value: "openai",
       label: PROVIDER_LABELS.openai,
-      description: `Usage of ${OPENAI_TRANSCRIPTION_MODEL} is billed to your OpenAI API account.\n${keyHelp}`,
+      description: `Usage of ${OPENAI_TRANSCRIPTION_MODEL} is billed to your OpenAI API account.\nUse Pi's OpenAI API key or OPENAI_API_KEY.`,
     },
     {
       value: "openai-codex",
