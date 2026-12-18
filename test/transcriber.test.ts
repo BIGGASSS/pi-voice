@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { test } from "node:test";
+import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { isolatedSettings } from "./post-processing-helper.js";
 import { OpenAITranscriptionError } from "../src/openai-transcription.js";
 import { defaultSettings } from "../src/settings.js";
 import {
   createOpenAITranscriber,
   resolveOpenAIApiKey,
+  resolveTranscriptionAuth,
   type ApiKeyResolution,
 } from "../src/transcriber.js";
 
@@ -121,6 +126,72 @@ test("the key is resolved for every take and a missing key fails before uploadin
   await assert.rejects(aborted.transcribe(pcm, defaultSettings(), controller.signal), (cause) => cause === reason);
   assert.equal(aborted.resolutions(), 0);
   assert.equal(aborted.forms.length, 0);
+});
+
+function codexToken(accountId: string): string {
+  const payload = { "https://api.openai.com/auth": { chatgpt_account_id: accountId } };
+  return `header.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.signature`;
+}
+
+test("Codex uses Pi's auth.json, sends only the WAV to ChatGPT and cleans the transcript", async (t) => {
+  const directory = isolatedSettings(t);
+  const authPath = join(directory, "auth.json");
+  const access = codexToken("account-1");
+  await writeFile(authPath, JSON.stringify({
+    openai: { type: "api_key", key: "sk-pi" },
+    "openai-codex": { type: "oauth", access, refresh: "unused", expires: Date.now() + 3_600_000 },
+  }));
+  const pi = new ModelRegistry(await ModelRuntime.create({
+    authPath, modelsPath: null, modelsStorePath: join(directory, "models-cache.json"),
+  }));
+  const requests: Request[] = [];
+  const transcribe = createOpenAITranscriber((provider) => resolveTranscriptionAuth(pi, provider), {
+    fetch: async (url, init) => {
+      requests.push(new Request(url, init));
+      return Response.json({ text: "Um, deploy cube ernetes." });
+    },
+  });
+  const settings = defaultSettings({ transcriptionProvider: "openai-codex", transcriptionLanguage: "en", dictionary });
+  const signal = new AbortController().signal;
+  assert.equal(await transcribe(pcm, settings, signal), "deploy Kubernetes.");
+  const req = requests[0]!;
+  assert.equal(req.url, "https://chatgpt.com/backend-api/transcribe");
+  assert.equal(req.method, "POST");
+  assert.equal(req.redirect, "error");
+  assert.equal(req.headers.get("authorization"), `Bearer ${access}`);
+  assert.equal(req.headers.get("chatgpt-account-id"), "account-1");
+  const form = await req.formData();
+  assert.deepEqual([...form.keys()], ["file"]);
+  const audio = form.get("file") as File;
+  assert.equal(audio.name, "audio.wav");
+  assert.equal(audio.type, "audio/wav");
+  assert.equal(audio.size, 44 + pcm.length * 2);
+
+  await transcribe(pcm, defaultSettings(), signal);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1]!.url, "https://api.openai.com/v1/audio/transcriptions");
+  assert.equal(requests[1]!.headers.get("authorization"), "Bearer sk-pi");
+  assert.equal(requests[1]!.headers.has("chatgpt-account-id"), false);
+});
+
+test("Codex fails closed for missing or invalid OAuth and custom or unknown endpoints", async () => {
+  const official = { provider: "openai-codex", baseUrl: "https://chatgpt.com/backend-api" };
+  for (const key of [undefined, "sk-not-oauth", "invalid.jwt.value", codexToken("bad\nheader")]) {
+    const pi = { ...registry(key, true), getAll: () => [official] as never };
+    const auth = await resolveTranscriptionAuth(pi, "openai-codex");
+    assert.equal(!auth.ok && auth.error.reason, "missing-codex");
+    assert.deepEqual(pi.lookups, ["openai-codex"]);
+  }
+  for (const { models, oauth } of [
+    { models: [], oauth: true },
+    { models: [official, { ...official, baseUrl: "https://gateway.example" }], oauth: true },
+    { models: [official], oauth: false },
+  ]) {
+    const pi = { ...registry(codexToken("account-1"), oauth), getAll: () => models as never };
+    const auth = await resolveTranscriptionAuth(pi, "openai-codex");
+    assert.equal(auth.ok, false);
+    assert.deepEqual(pi.lookups, []);
+  }
 });
 
 test("a key for a custom openai endpoint is never sent to OpenAI", async () => {

@@ -109,6 +109,22 @@ for (const [status, reason] of statusCases) {
   });
 }
 
+test("Codex failures don't expose backend speech or suggest changing the API key", async () => {
+  for (const status of [401, 403, 500]) {
+    const { calls, fetch } = fakeFetch(() => Response.json({ error: { message: "private speech" } }, { status }));
+    await assert.rejects(
+      transcribeWithOpenAI({ codex: { token: "token", accountId: "acct" }, pcm: speech(), fetch }),
+      (error: unknown) => {
+        assert.ok(error instanceof OpenAITranscriptionError);
+        assert.doesNotMatch(error.message, /private speech|API key/);
+        assert.match(error.message, status === 500 ? /HTTP 500/ : /\/login openai-codex/);
+        return true;
+      },
+    );
+    assert.equal(calls.length, 1);
+  }
+});
+
 test("a server failure without a JSON error falls back to the status", async () => {
   const { fetch } = fakeFetch(() => new Response("<html>bad gateway</html>", { status: 502 }));
   await assert.rejects(

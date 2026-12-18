@@ -10,7 +10,7 @@ import { VoiceKeys } from "./keybindings.js";
 import { createTranscriptPostProcessor } from "./post-processing.js";
 import type { TranscribeSettings } from "./settings.js";
 import { displayShortcut } from "./shortcut-core.js";
-import { createContextTranscriber, resolveOpenAIApiKey } from "./transcriber.js";
+import { createContextTranscriber, resolveTranscriptionAuth } from "./transcriber.js";
 import type { RecordingMeter } from "./visualizer.js";
 
 type ActiveRecording = {
@@ -143,14 +143,19 @@ export function createPiVoiceRuntime(
       ctx.ui.notify(settingsReadWarning, "warning");
     }
     if (settings && upgradingFromLocal) {
-      const { confirmCloudTranscription } = await import("./onboarding.js");
-      if (!await confirmCloudTranscription(ctx, "Pi Voice now transcribes with OpenAI")) {
+      const { chooseTranscriptionProvider } = await import("./provider-picker.js");
+      const transcriptionProvider = await chooseTranscriptionProvider(
+        ctx, undefined, "Pi Voice now transcribes with OpenAI",
+      );
+      if (!transcriptionProvider) {
         return { completedFirstRun: false };
       }
       const { writeSettings } = await import("./settings.js");
       const { legacySettingsPath } = await import("./settings-path.js");
       try {
-        await writeSettings(settings);
+        const updated = { ...settings, transcriptionProvider };
+        await writeSettings(updated);
+        settings = updated;
         // Retire the pre-rename file so it can't resurface if pi-voice.json is deleted.
         await unlink(legacySettingsPath()).catch(() => undefined);
       } catch (error) {
@@ -294,9 +299,9 @@ export function createPiVoiceRuntime(
       }
     }
     // Fail before recording rather than after the user has spoken.
-    const key = await resolveOpenAIApiKey(ctx.modelRegistry);
-    if (!key.ok) {
-      ctx.ui.notify(key.error.message, "error");
+    const auth = await resolveTranscriptionAuth(ctx.modelRegistry, configured.transcriptionProvider);
+    if (!auth.ok) {
+      ctx.ui.notify(auth.error.message, "error");
       return;
     }
     const { RecordingMeter, showTranscribeStatus } = await loadVisualizer();

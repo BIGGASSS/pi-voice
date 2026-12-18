@@ -33,6 +33,7 @@ test("defaults are OpenAI settings with automatic detection and filler-word remo
   assert.deepEqual(defaultSettings(), {
     version: 2,
     shortcut: DEFAULT_SHORTCUT,
+    transcriptionProvider: "openai",
     transcriptionLanguage: "auto",
     microphone: { type: "system-default" },
     dictionary: [],
@@ -55,6 +56,7 @@ test("version 1 settings migrate, keeping shortcut, microphone, and correction",
   assert.deepEqual(result.settings, {
     version: 2,
     shortcut: "ctrl+alt+g",
+    transcriptionProvider: "openai",
     transcriptionLanguage: "en",
     microphone: { type: "device", name: "Test microphone", occurrence: 1 },
     dictionary: [],
@@ -87,6 +89,13 @@ test("version 1 settings under the legacy filename are not saved before cloud co
   await stat(join(directory, "pi-transcribe.json"));
 });
 
+test("existing version 2 settings keep API-key billing", async (t) => {
+  const directory = isolatedSettings(t);
+  const { transcriptionProvider: _, ...existing } = defaultSettings();
+  await writeFile(join(directory, "pi-voice.json"), JSON.stringify(existing));
+  assert.deepEqual((await readSettings()).settings, defaultSettings());
+});
+
 test("version 2 settings round-trip with dictionary and filler-word preferences", async (t) => {
   isolatedSettings(t);
   const settings = defaultSettings({
@@ -113,6 +122,7 @@ test("invalid stored values are normalized or rejected", async (t) => {
 
   for (const invalid of [
     { ...defaultSettings(), version: 3 },
+    { ...defaultSettings(), transcriptionProvider: "unknown" },
     { ...defaultSettings(), shortcut: 5 },
     { ...defaultSettings(), microphone: { type: "device", name: " ", occurrence: 0 } },
   ]) {

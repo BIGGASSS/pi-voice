@@ -4,7 +4,11 @@ import {
   OPENAI_TRANSCRIPTION_LANGUAGES,
   type TranscriptionLanguage,
 } from "./languages.js";
+import type { TranscriptionProvider } from "./settings.js";
 import { SingleSelectPicker, type SingleSelectChoice } from "./ui-components.js";
+
+export const CODEX_LANGUAGE_HELP =
+  "Codex detects the language automatically. This setting only affects local filler-word removal.";
 
 export function transcriptionLanguageChoices(): SingleSelectChoice<TranscriptionLanguage>[] {
   return [
@@ -22,7 +26,7 @@ export function transcriptionLanguageChoices(): SingleSelectChoice<Transcription
 export async function chooseTranscriptionLanguage(
   ctx: ExtensionContext,
   current: TranscriptionLanguage,
-  options: { title?: string; subtitle?: string; cancelLabel?: string } = {},
+  options: { title?: string; subtitle?: string; cancelLabel?: string; provider?: TranscriptionProvider } = {},
 ): Promise<TranscriptionLanguage | undefined> {
   return ctx.ui.custom<TranscriptionLanguage | undefined>((tui, theme, keybindings, done) =>
     new SingleSelectPicker(
@@ -35,7 +39,9 @@ export async function chooseTranscriptionLanguage(
         title: options.title ?? "Transcription language",
         subtitle:
           options.subtitle ??
-          "A fixed language improves accuracy; automatic detection handles mixed or other languages.",
+          (options.provider === "openai-codex"
+            ? CODEX_LANGUAGE_HELP
+            : "A fixed language improves accuracy; automatic detection handles mixed or other languages."),
         searchable: true,
         cancelLabel: options.cancelLabel ?? "back",
       },

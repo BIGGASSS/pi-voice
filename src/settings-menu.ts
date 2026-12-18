@@ -9,7 +9,7 @@ import {
   formatDictionary,
   parseDictionary,
 } from "./dictionary.js";
-import { chooseTranscriptionLanguage } from "./language-picker.js";
+import { chooseTranscriptionLanguage, CODEX_LANGUAGE_HELP } from "./language-picker.js";
 import { transcriptionLanguageSummary } from "./languages.js";
 import {
   chooseMicrophone,
@@ -18,12 +18,12 @@ import {
   microphoneSummary,
   type MicrophonePermission,
 } from "./microphone-picker.js";
-import { OPENAI_TRANSCRIPTION_MODEL } from "./openai-transcription.js";
+import { chooseTranscriptionProvider, PROVIDER_LABELS } from "./provider-picker.js";
 import { postProcessingSummary, showPostProcessingMenu } from "./post-processing-menu.js";
 import { writeSettings, type TranscribeSettings } from "./settings.js";
 import { displayShortcut } from "./shortcut-core.js";
 import { createShortcutPicker } from "./shortcuts.js";
-import { resolveOpenAIApiKey, type ApiKeyResolution } from "./transcriber.js";
+import { resolveTranscriptionAuth, type TranscriptionAuth } from "./transcriber.js";
 import {
   padToWidth,
   SingleSelectPicker,
@@ -37,7 +37,7 @@ const SETTINGS_LABEL_WIDTH = 25;
 const SETTINGS_ROW_OVERHEAD = SETTINGS_LABEL_WIDTH + 6;
 
 type SettingsAction =
-  | "api-key"
+  | "provider"
   | "transcription-language"
   | "dictionary"
   | "filler-words"
@@ -50,12 +50,6 @@ type SettingsHomeChoice = SingleSelectChoice<SettingsAction> & {
   /** Render the summary in the error color. */
   alert?: boolean;
 };
-
-export function apiKeySummary(key: ApiKeyResolution): string {
-  if (key.ok) return key.source === "env" ? "✓ OPENAI_API_KEY" : "✓ Pi OpenAI credential";
-  if (key.error.reason === "oauth-only") return "✗ ChatGPT sign-in only";
-  return key.error.reason === "custom-endpoint" ? "✗ Custom endpoint key" : "✗ Not configured";
-}
 
 async function saveUpdatedSettings(
   ctx: ExtensionContext,
@@ -80,27 +74,33 @@ async function saveUpdatedSettings(
 function settingsHomeChoices(
   configured: TranscribeSettings,
   permission: MicrophonePermission,
-  key: ApiKeyResolution,
+  auth: TranscriptionAuth,
 ): SettingsHomeChoice[] {
+  const codex = configured.transcriptionProvider === "openai-codex";
+  const provider = PROVIDER_LABELS[configured.transcriptionProvider];
   const choices: SettingsHomeChoice[] = [
     {
-      value: "api-key",
-      label: "OpenAI API key",
-      summary: apiKeySummary(key),
-      alert: !key.ok,
-      description: `Recordings are uploaded to OpenAI (${OPENAI_TRANSCRIPTION_MODEL}) using Pi's OpenAI API key or OPENAI_API_KEY`,
+      value: "provider",
+      label: "Transcription provider",
+      summary: auth.ok ? `✓ ${auth.source === "env" ? "OPENAI_API_KEY" : provider}` : `✗ ${provider}`,
+      alert: !auth.ok,
+      description: auth.ok ? "Choose between OpenAI API billing and your ChatGPT plan" : auth.error.message,
     },
     {
       value: "transcription-language",
       label: "Transcription language",
       summary: transcriptionLanguageSummary(configured.transcriptionLanguage),
-      description: "Language expected in recordings, or automatic detection",
+      description: codex
+        ? CODEX_LANGUAGE_HELP
+        : "Language expected in recordings, or automatic detection",
     },
     {
       value: "dictionary",
       label: "Dictionary",
       summary: dictionarySummary(configured.dictionary),
-      description: "Names and jargon sent to OpenAI as hints, plus misheard spellings to replace",
+      description: codex
+        ? "Replace misheard spellings locally. Codex does not receive dictionary hints."
+        : "Names and jargon sent to OpenAI as hints, plus misheard spellings to replace",
     },
     {
       value: "filler-words",
@@ -149,10 +149,10 @@ async function showSettingsHome(
   ctx: ExtensionContext,
   configured: TranscribeSettings,
   permission: MicrophonePermission,
-  key: ApiKeyResolution,
+  auth: TranscriptionAuth,
 ): Promise<SettingsAction | undefined> {
   return ctx.ui.custom<SettingsAction | undefined>((tui, theme, keybindings, done) => {
-    const choices = settingsHomeChoices(configured, permission, key);
+    const choices = settingsHomeChoices(configured, permission, auth);
     const rows = new Map(choices.map((choice) => [choice.value, choice]));
     return new SingleSelectPicker(
       tui,
@@ -183,20 +183,6 @@ async function showSettingsHome(
       done,
     );
   });
-}
-
-export function showApiKeyHelp(ctx: ExtensionContext, key: ApiKeyResolution): void {
-  if (key.ok) {
-    const source = key.source === "env"
-      ? "the OPENAI_API_KEY environment variable"
-      : "Pi's OpenAI credential";
-    ctx.ui.notify(
-      `Pi Voice uploads recordings to OpenAI using ${source}. Use /login or /logout to change Pi's credential.`,
-      "info",
-    );
-    return;
-  }
-  ctx.ui.notify(key.error.message, "warning");
 }
 
 async function editDictionary(
@@ -269,17 +255,21 @@ export async function showSettingsMenu(
   let reload = configured.shortcut !== registeredShortcut;
   // Checked on open and refreshed whenever the Microphone row is activated,
   // where access problems are surfaced and fixed.
-  let [permission, key] = await Promise.all([
+  let [permission, auth] = await Promise.all([
     testMicrophonePermission(),
-    resolveOpenAIApiKey(ctx.modelRegistry),
+    resolveTranscriptionAuth(ctx.modelRegistry, configured.transcriptionProvider),
   ]);
   while (true) {
-    const action = await showSettingsHome(ctx, configured, permission, key);
+    const action = await showSettingsHome(ctx, configured, permission, auth);
     if (!action) return reload;
 
-    if (action === "api-key") {
-      key = await resolveOpenAIApiKey(ctx.modelRegistry);
-      showApiKeyHelp(ctx, key);
+    if (action === "provider") {
+      const transcriptionProvider = await chooseTranscriptionProvider(ctx, configured.transcriptionProvider);
+      if (!transcriptionProvider) continue;
+      if (transcriptionProvider !== configured.transcriptionProvider) {
+        await saveUpdatedSettings(ctx, configured, { ...configured, transcriptionProvider });
+      }
+      auth = await resolveTranscriptionAuth(ctx.modelRegistry, configured.transcriptionProvider);
       continue;
     }
 
@@ -287,6 +277,7 @@ export async function showSettingsMenu(
       const transcriptionLanguage = await chooseTranscriptionLanguage(
         ctx,
         configured.transcriptionLanguage,
+        { provider: configured.transcriptionProvider },
       );
       if (
         !transcriptionLanguage ||

@@ -2,65 +2,11 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { testMicrophonePermission } from "./audio.js";
 import { chooseTranscriptionLanguage } from "./language-picker.js";
 import { chooseMicrophone, microphonesEqual } from "./microphone-picker.js";
-import { OPENAI_TRANSCRIPTION_MODEL } from "./openai-transcription.js";
+import { chooseTranscriptionProvider } from "./provider-picker.js";
 import { defaultSettings, writeSettings, type TranscribeSettings } from "./settings.js";
 import { DEFAULT_SHORTCUT } from "./shortcut-core.js";
 import { createShortcutPicker } from "./shortcuts.js";
-import { resolveOpenAIApiKey, type ApiKeyResolution } from "./transcriber.js";
 import { tryVoice } from "./try-it.js";
-import { SingleSelectPicker, type SingleSelectChoice } from "./ui-components.js";
-
-function requireTui(ctx: ExtensionContext): boolean {
-  if (ctx.mode === "tui") return true;
-  ctx.ui.notify("Pi Voice configuration requires the interactive TUI", "error");
-  return false;
-}
-
-function keyStatus(key: ApiKeyResolution): string {
-  if (key.ok) {
-    return key.source === "env"
-      ? "✓ Using the OPENAI_API_KEY environment variable."
-      : "✓ Using Pi's OpenAI credential.";
-  }
-  return `✗ ${key.error.message}`;
-}
-
-/**
- * Say plainly that audio leaves the machine, and which key pays for it. Also
- * asked of users upgrading from the local-model version, whose audio never left.
- */
-export async function confirmCloudTranscription(
-  ctx: ExtensionContext,
-  title = "Pi Voice setup · 1 of 3 · Transcribe with OpenAI",
-): Promise<boolean> {
-  if (!requireTui(ctx)) return false;
-  const key = await resolveOpenAIApiKey(ctx.modelRegistry);
-  const choices: SingleSelectChoice<"continue">[] = [{
-    value: "continue",
-    label: "Continue",
-    description: key.ok
-      ? "Recordings will be sent to OpenAI"
-      : "Finish setup now and add a key before your first recording",
-  }];
-  const choice = await ctx.ui.custom<"continue" | undefined>((tui, theme, keybindings, done) =>
-    new SingleSelectPicker(
-      tui,
-      theme,
-      keybindings,
-      choices,
-      undefined,
-      {
-        title,
-        subtitle:
-          `Recordings are uploaded to OpenAI (${OPENAI_TRANSCRIPTION_MODEL}) when you stop recording, ` +
-          `and usage is billed to your OpenAI API account.\n${keyStatus(key)}`,
-        cancelLabel: "exit",
-      },
-      done,
-    ),
-  );
-  return choice === "continue";
-}
 
 async function chooseOnboardingShortcut(
   ctx: ExtensionContext,
@@ -100,6 +46,7 @@ async function finishOnboarding(
       const transcriptionLanguage = await chooseTranscriptionLanguage(
         ctx,
         configured.transcriptionLanguage,
+        { provider: configured.transcriptionProvider },
       );
       if (transcriptionLanguage && transcriptionLanguage !== configured.transcriptionLanguage) {
         updated = { ...configured, transcriptionLanguage };
@@ -129,17 +76,19 @@ export async function runOnboarding(
   shortcut = DEFAULT_SHORTCUT,
   previous?: TranscribeSettings,
 ): Promise<TranscribeSettings | undefined> {
-  if (!requireTui(ctx)) return undefined;
-  if (!await confirmCloudTranscription(ctx)) return undefined;
+  const transcriptionProvider = await chooseTranscriptionProvider(
+    ctx, previous?.transcriptionProvider, "Pi Voice setup · 1 of 3 · Transcribe with OpenAI",
+  );
+  if (!transcriptionProvider) return undefined;
 
   const transcriptionLanguage = await chooseTranscriptionLanguage(
     ctx,
     previous?.transcriptionLanguage ?? "auto",
-    { title: "Pi Voice setup · 2 of 3 · Transcription language", cancelLabel: "exit" },
+    { title: "Pi Voice setup · 2 of 3 · Transcription language", cancelLabel: "exit", provider: transcriptionProvider },
   );
   if (!transcriptionLanguage) return undefined;
 
-  const configured = defaultSettings({ ...previous, shortcut, transcriptionLanguage });
+  const configured = defaultSettings({ ...previous, shortcut, transcriptionProvider, transcriptionLanguage });
   if (!await saveOnboardingSettings(ctx, configured)) return undefined;
   return finishOnboarding(ctx, configured);
 }

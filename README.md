@@ -2,7 +2,7 @@
 
 Speech-to-text dictation for Pi, powered by OpenAI.
 
-Press a keyboard shortcut, talk, and the resulting transcript will be put directly into your chat. Recordings are transcribed by OpenAI's `gpt-transcribe` model, following the cloud transcription in [T3 Code](https://github.com/pingdotgg/t3code).
+Press a keyboard shortcut, talk, and the resulting transcript will be put directly into your chat. Choose between an OpenAI API key and your ChatGPT plan through OpenAI Codex.
 
 ## Install
 
@@ -18,33 +18,43 @@ If you prefer being on the development tip, you can install from GitHub:
 pi install ssh://git@github.com/earendil-works/pi-voice
 ```
 
-## OpenAI API key
+## Transcription provider
 
-Pi Voice uses Pi's own OpenAI credential, so nothing is stored by the extension:
+Choose a provider during setup or in **/voice-settings → Transcription provider**. Existing API-key installations keep their current billing path. Pi Voice saves only the choice, not the credentials, and never falls back to the other provider.
+
+### OpenAI Codex (ChatGPT)
+
+Run `/login openai-codex` in Pi, sign in with ChatGPT, and choose **OpenAI Codex (ChatGPT)**. Pi manages the OAuth credentials in its own `auth.json` and refreshes them as needed. No Codex CLI installation, separate Codex login, or API key is required.
+
+Pi Voice uses the same [dictation endpoint as Codex](https://github.com/openai/codex/blob/1b58a74538347fdf54e7cbe6f85000fbfb78551b/codex-rs/backend-client/src/client.rs#L514-L548). Access depends on your ChatGPT account. Only the recording is uploaded: Codex detects the language automatically and receives no dictionary hints. The language setting still controls local filler-word removal. Dictionary replacements and optional post-processing work with both providers.
+
+### OpenAI API key
+
+This provider uses `gpt-transcribe`, following the cloud transcription in [T3 Code](https://github.com/pingdotgg/t3code). Pi Voice looks for:
 
 1. an `openai` API key added with `/login` (or set in `auth.json`, including `!command` keys), then
 2. the `OPENAI_API_KEY` environment variable.
 
-A ChatGPT subscription sign-in can't call OpenAI's audio API. If Pi is signed in to OpenAI that way, Pi Voice uses `OPENAI_API_KEY` instead. The same applies when Pi's `openai` provider points at a custom endpoint, such as a gateway, or its endpoint can't be confirmed: that key is never sent to OpenAI. Transcription is billed to that OpenAI API account.
+A ChatGPT sign-in under `openai` isn't an API key. In that case this provider uses `OPENAI_API_KEY` instead. The same applies when Pi's `openai` provider points at a custom endpoint, such as a gateway, or its endpoint can't be confirmed: that key is never sent to OpenAI. Transcription is billed to that OpenAI API account.
 
-**Privacy:** each recording is uploaded to OpenAI when you stop recording. Nothing is sent while you are still speaking or after you cancel with `Esc`.
+**Privacy (both providers):** each recording is uploaded to OpenAI when you stop recording. Nothing is sent while you are still speaking or after you cancel with `Esc`.
 
 ## Usage
 
 The extension registers:
 
 - a configurable terminal shortcut (`Ctrl+Alt+Z` by default) to start and stop recording;
-- `/voice-settings` for the API key status, transcription language, dictionary, filler-word removal, post-processing, microphone, and shortcut settings.
+- `/voice-settings` for the transcription provider and sign-in status, language, dictionary, filler-word removal, post-processing, microphone, and shortcut settings.
 
 `/transcribe` remains available as a compatibility alias for `/voice-settings`. The `/voice` command is reserved for a future voice mode.
 
-Press the shortcut while Pi has focus, speak, then press it again. A live level meter appears above the editor while recording. `Esc` cancels recording or an in-flight upload. The recording is uploaded once as 16 kHz mono WAV and the transcript is inserted at the editor cursor. OpenAI accepts up to 25 MB per upload (about 13 minutes). Requests time out after two minutes. The shortcut is a Pi terminal binding, not a global OS hotkey.
+Press the shortcut while Pi has focus, speak, then press it again. A live level meter appears above the editor while recording. `Esc` cancels recording or an in-flight upload. The recording is uploaded once as 16 kHz mono WAV and the transcript is inserted at the editor cursor. Pi Voice limits uploads to 25 MB (about 13 minutes). Requests time out after two minutes. The shortcut is a Pi terminal binding, not a global OS hotkey.
 
-The first press runs a short setup: confirm cloud transcription, choose a language, and try a recording.
+The first press runs a short setup: choose a cloud transcription provider, choose a language, and try a recording.
 
 ### Transcription language
 
-Choose **Detect automatically** or one of the languages OpenAI accepts as an explicit hint. A fixed language usually improves accuracy. Automatic detection also handles languages that aren't listed.
+With an API key, choose **Detect automatically** or one of the languages OpenAI accepts as an explicit hint. A fixed language usually improves accuracy. Automatic detection also handles languages that aren't listed.
 
 ### Dictionary
 
@@ -55,7 +65,7 @@ Kubernetes
 Pi Voice: pie voice, pi voys
 ```
 
-Every term is sent to OpenAI as a recognition keyword. Spellings after the colon are replaced with the term in the transcript, matching whole words regardless of case. Each spelling may be up to 50 characters. You can add up to 100 terms with up to 8 replacements each.
+With an API key, every term is sent to OpenAI as a recognition keyword. With either provider, spellings after the colon are replaced with the term in the transcript, matching whole words regardless of case. Each spelling may be up to 50 characters. You can add up to 100 terms with up to 8 replacements each.
 
 ### Filler words
 

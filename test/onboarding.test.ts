@@ -6,6 +6,7 @@ import { initTheme, type ExtensionContext } from "@earendil-works/pi-coding-agen
 import type { Component } from "@earendil-works/pi-tui";
 import { runOnboarding } from "../src/onboarding.js";
 import { defaultSettings, readSettings, type TranscribeSettings } from "../src/settings.js";
+import { showSettingsMenu } from "../src/settings-menu.js";
 import { TryItPane } from "../src/try-it.js";
 import { SingleSelectPicker } from "../src/ui-components.js";
 import { Deferred } from "./deferred.js";
@@ -69,15 +70,15 @@ function isolatedEnvironment(t: TestContext): string {
 const text = (pane: Component) => pane.render(100).join("\n").replace(/\s+/g, " ");
 
 function consent(choice: "continue" | "exit", check?: (rendered: string) => void): Step {
-  return (pane, done) => {
+  return (pane) => {
     assert.ok(pane instanceof SingleSelectPicker);
     const rendered = text(pane);
     assert.match(rendered, /Pi Voice setup · 1 of 3 · Transcribe with OpenAI/);
-    assert.match(rendered, /Recordings are uploaded to OpenAI \(gpt-transcribe\)/);
+    assert.match(rendered, /Recordings are uploaded to OpenAI/);
+    assert.match(rendered, /OpenAI Codex \(ChatGPT\)/);
     assert.match(rendered, /billed to your OpenAI API account/);
     check?.(rendered);
-    if (choice === "exit") pane.handleInput(ESC);
-    else done(choice);
+    pane.handleInput(choice === "exit" ? ESC : "\r");
   };
 }
 
@@ -140,7 +141,7 @@ test("without a key, consent explains the problem and setup can still finish", a
   assert.equal((await readSettings()).settings, undefined);
 });
 
-test("a ChatGPT sign-in is reported as unusable, and the environment key is named", async (t) => {
+test("an openai ChatGPT sign-in is not an API key, and the environment key is named", async (t) => {
   isolatedEnvironment(t);
   const oauth = scriptedContext([
     consent("exit", (rendered) => assert.match(rendered, /ChatGPT subscription, which can't be used/)),
@@ -155,6 +156,52 @@ test("a ChatGPT sign-in is reported as unusable, and the environment key is name
   assert.equal(await runOnboarding(env.ctx), undefined);
   env.assertFinished();
   assert.equal((await readSettings()).settings, undefined);
+});
+
+test("Codex setup saves the choice and skips Try it without Codex OAuth, even with an API key", async (t) => {
+  isolatedEnvironment(t);
+  const script = scriptedContext([
+    (pane) => {
+      assert.ok(pane instanceof SingleSelectPicker);
+      pane.handleInput("\x1b[B");
+      assert.match(text(pane), /\/login openai-codex/);
+      pane.handleInput("\r");
+    },
+    language("en", /only affects local filler-word removal/),
+  ]);
+  script.ctx.modelRegistry.getAll = () => [
+    { provider: "openai", baseUrl: "https://api.openai.com/v1" },
+    { provider: "openai-codex", baseUrl: "https://chatgpt.com/backend-api" },
+  ] as never;
+  const settings = await runOnboarding(script.ctx);
+  script.assertFinished();
+  assert.equal(settings?.transcriptionProvider, "openai-codex");
+  assert.deepEqual((await readSettings()).settings, settings);
+  assert.match(script.notifications[0]!.message, /\/login openai-codex/);
+});
+
+test("the settings picker can switch from Codex to API billing and cancel a later change", async (t) => {
+  isolatedEnvironment(t);
+  const configured = defaultSettings({ transcriptionProvider: "openai-codex" });
+  const script = scriptedContext([
+    (_, done) => done("provider"),
+    (pane) => {
+      assert.ok(pane instanceof SingleSelectPicker);
+      assert.match(text(pane), /→ ✓ OpenAI Codex/);
+      pane.handleInput("\x1b[A");
+      pane.handleInput("\r");
+    },
+    (pane, done) => {
+      assert.match(text(pane), /✓ OpenAI API key/);
+      done("provider");
+    },
+    (pane) => pane.handleInput!(ESC),
+    (_, done) => done(undefined),
+  ]);
+  await showSettingsMenu({} as never, script.ctx, configured, configured.shortcut);
+  script.assertFinished();
+  assert.equal(configured.transcriptionProvider, "openai");
+  assert.deepEqual((await readSettings()).settings, configured);
 });
 
 test("Try it can change the language, saving it and returning to Try it", async (t) => {
